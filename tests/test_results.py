@@ -56,3 +56,9 @@ def test_giant_first_item_cannot_defeat_the_limit():
     rows = [{"blob": "x" * 90_000}] + [{"i": i} for i in range(100)]
     shaped = shape([json.dumps(rows)])
     assert shaped.unit == "characters" and len(shaped.text) < 10_000
+
+
+def test_small_rows_before_a_giant_one_do_not_leave_the_preview_empty():
+    text = json.dumps({"slug": "x", "title": "Braess", "body": "word " * 4000, "tags": ["a"]}, indent=2)
+    shaped = shape([text])
+    assert shaped.is_preview and "word word" in shaped.text and len(shaped.text) < len(text) / 5

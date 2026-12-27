@@ -164,6 +164,8 @@ def shape(
     total, unit = len(table.rows), table.unit
     shown = max(1, math.ceil(total * ratio))
     head = table.render(table.rows[:shown])
-    if len(head) > 2 * budget:  # one giant row (minified text, huge object): cut by characters
+    # When row sizes are very uneven (one holds a whole article), a tenth of the rows can be
+    # nearly all of the text or almost none of it. Cut by characters then.
+    if not budget / 2 <= len(head) <= 2 * budget:
         head, shown, total, unit = full[:budget], budget, len(full), "characters"
     return Shaped(head + note, full + note, True, shown, total, unit)
