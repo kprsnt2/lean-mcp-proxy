@@ -95,18 +95,26 @@ async def main(repo: str | None) -> None:
         # 2. What discovery costs, and whether it finds the right tool.
         print("## Keyword search (the fallback)\n")
         print("| Question set | Tasks | Right tool first | In top 5 | In top 8 (default) |\n|---|---|---|---|---|")
-        searches, describes = [], []
-        for label, filename in (("Tuning set", "queries.json"), ("Held-out set", "queries_heldout.json")):
-            queries = json.loads((HERE / filename).read_text())
-            ranks = []
-            for query, expected in queries:
-                hits = proxy.index.search(query, 8)
+        tuning = json.loads((HERE / "queries.json").read_text())
+        held = json.loads((HERE / "queries_heldout.json").read_text())
+        haiku = json.loads((HERE / "haiku_heldout.json").read_text())  # one recorded run of each kind
+        sets = (
+            ("Tuning set, request as the query", [(task, None, want) for task, want in tuning]),
+            ("Held-out set, request as the query", [(task, None, want) for task, want in held]),
+            ("Held-out set, query written by Claude Haiku", [(haiku[t]["query"], haiku[t]["server"], w) for t, w in held]),
+        )
+        describes = [proxy.describe({"name": want[0]}).content[0].text for _, want in tuning + held]
+        for label, rows in sets:
+            ranks, searches = [], []
+            for query, server, expected in rows:
+                hits = proxy.index.search(query, 8, server)
                 ranks.append(next((i + 1 for i, hit in enumerate(hits) if hit in expected), 99))
-                searches.append(proxy.search({"query": query}).content[0].text)
-                describes.append(proxy.describe({"name": expected[0]}).content[0].text)
+                searches.append(proxy.search({"query": query, "server": server}).content[0].text)
             top = [f"{sum(r <= k for r in ranks) / len(ranks):.0%}" for k in (1, 5, 8)]
-            print(f"| {label} | {len(queries)} | {top[0]} | {top[1]} | {top[2]} |")
-        search_avg = sum(tokens(searches)) / len(searches)
+            print(f"| {label} | {len(rows)} | {top[0]} | {top[1]} | {top[2]} |")
+        right = sum(haiku[task]["pick"] in want for task, want in held)
+        print(f"\nClaude Haiku picking from the name list (held-out set): {right} of {len(held)} right.")
+        search_avg = sum(tokens(searches)) / len(searches)  # of the last set: what a model would really send
         describe_avg = sum(tokens(describes)) / len(describes)
         listings = tokens([proxy.search({"server": s}).content[0].text for s in proxy.servers])
         print(f"\nAverage tokens: one search {search_avg:,.0f}, one describe {describe_avg:,.0f}, "

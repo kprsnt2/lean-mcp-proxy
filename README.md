@@ -35,12 +35,18 @@ A preview saves tokens only if it is enough. Loading the full result afterwards 
 
 **Finding the right tool**, on 47 requests in everyday words such as "get rid of the old temp file":
 
-| How the tool was chosen | Right tool first | Right tool in the top 8 |
-|---|---|---|
-| By Claude Haiku, from the name list | 46 of 47 (98%) | |
-| By keyword search alone | 40% | 70% |
+| | All tools loaded directly | Proxy, search only (`--names-budget 0`) | Proxy, names listed (default) |
+|---|---|---|---|
+| Tool definitions in context | 40,435 tokens | 343 tokens | 1,248 tokens |
+| Added for each new tool used | nothing | about 350 tokens (search + definition) | about 220 tokens (definition) |
+| Right tool on the first try | not measured | 42 of 47 (89%) | 46 of 47 (98%) |
+| Right tool among the 8 search results | | 47 of 47 (100%) | |
 
-These requests were not used to tune anything, but the author of the code wrote them. The Haiku figure is a single run in which the model got only the names and the requests, so it measures picking a tool, not finishing a task. Its one miss was "close that popup alert", where it chose the click tool over the dialog handler.
+Both proxy columns are single runs of Claude Haiku. With search only, it saw the search tool's description, wrote one search per request and could narrow it to one server. With names listed, it saw the names and picked one. Keyword search does much worse when given a request word for word (40% first, 70% in the top 8), so the model's choice of words matters.
+
+Listing the names buys a better first pick and costs about 900 tokens up front. It works out cheaper only in sessions that use seven or more different tools.
+
+The requests were not used to tune anything, but the author of the code wrote them. This measures picking a tool, not finishing a task.
 
 ## The four tools
 
@@ -51,7 +57,7 @@ These requests were not used to tune anything, but the author of the code wrote 
 | `call_tool` | Runs a tool, then applies DISTINCT and LIMIT to the result. |
 | `load_full_result` | Returns a previewed result in full, after the user agrees. |
 
-**Names up front:** the names are listed while they fit in `--names-budget` (default 3,000 tokens, estimated at 4 characters per token, which is room for a few hundred tools). Past that, or with `--names-budget 0`, the definitions drop to about 350 tokens and the model has to find tools by keyword search, which is much less reliable.
+**Names up front:** the names are listed while they fit in `--names-budget` (default 3,000 tokens, estimated at 4 characters per token, which is room for a few hundred tools). Past that, or with `--names-budget 0`, the definitions drop to about 350 tokens and the model finds tools by keyword search instead.
 
 **DISTINCT** merges identical rows, list items or text blocks and keeps a count. In plain text only back-to-back repeated lines are merged, so code and logs keep their order. It is skipped when it would save little. Pass `distinct: false` to get exact text.
 
@@ -118,6 +124,10 @@ pip install pytest && python -m pytest
 python benchmark/benchmark.py /path/to/a/git/repo
 ```
 
-The script reproduces the token and keyword-search numbers. The Haiku run is not part of it: to repeat it, give a model the `enum` from `describe_tool` and the requests in `benchmark/queries_heldout.json`, and ask for one name per request.
+The script reproduces the token and search numbers. It scores the recorded Haiku answers in `benchmark/haiku_heldout.json` but does not call a model.
 
 Tested with Python 3.13 and MCP Python SDK 2.3.0. The `git log` row used the `modelcontextprotocol/python-sdk` repository at commit `528341b`.
+
+## License
+
+[MIT](LICENSE)

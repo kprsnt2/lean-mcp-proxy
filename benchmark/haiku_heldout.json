@@ -1,0 +1,237 @@
+{
+ "open the README and tell me what it says": {
+  "server": "filesystem",
+  "query": "read README file contents",
+  "pick": "filesystem.read_text_file"
+ },
+ "i need the contents of these three files at once": {
+  "server": "filesystem",
+  "query": "read multiple files",
+  "pick": "filesystem.read_multiple_files"
+ },
+ "make a folder called reports": {
+  "server": "filesystem",
+  "query": "create directory folder",
+  "pick": "filesystem.create_directory"
+ },
+ "add one more line at the end of notes.txt": {
+  "server": "filesystem",
+  "query": "append line file end",
+  "pick": "filesystem.append_file"
+ },
+ "duplicate this file as a backup": {
+  "server": "filesystem",
+  "query": "copy duplicate file backup",
+  "pick": "filesystem.copy_file"
+ },
+ "get rid of the old temp file": {
+  "server": "filesystem",
+  "query": "delete remove file temp",
+  "pick": "filesystem.delete_file"
+ },
+ "give me a tree view of the project": {
+  "server": "filesystem",
+  "query": "directory tree view",
+  "pick": "filesystem.directory_tree"
+ },
+ "which folders am i allowed to touch": {
+  "server": "filesystem",
+  "query": "allowed directories access",
+  "pick": "filesystem.list_allowed_directories"
+ },
+ "show me this png": {
+  "server": "filesystem",
+  "query": "read image png",
+  "pick": "filesystem.read_media_file"
+ },
+ "note down that Priya moved to the data team": {
+  "server": "memory",
+  "query": "create entity observation Priya data team",
+  "pick": "memory.add_observations"
+ },
+ "link Priya to the analytics project": {
+  "server": "memory",
+  "query": "create relation Priya analytics project",
+  "pick": "memory.create_relations"
+ },
+ "dump everything you know so far": {
+  "server": "memory",
+  "query": "read graph all entities",
+  "pick": "memory.read_graph"
+ },
+ "that fact about him is wrong, remove it": {
+  "server": "memory",
+  "query": "delete observation",
+  "pick": "memory.delete_observations"
+ },
+ "is there already a ticket about this crash?": {
+  "server": "github",
+  "query": "search issues crash ticket",
+  "pick": "github.search_issues"
+ },
+ "close issue 42": {
+  "server": "github",
+  "query": "close issue",
+  "pick": "github.update_issue"
+ },
+ "make a new repo for my side project": {
+  "server": "github",
+  "query": "create repository",
+  "pick": "github.create_repository"
+ },
+ "who has reviewed PR 17 so far": {
+  "server": "github",
+  "query": "list pull request reviews",
+  "pick": "github.get_pull_request_reviews"
+ },
+ "did the CI checks pass on the PR": {
+  "server": "github",
+  "query": "pull request checks status CI",
+  "pick": "github.get_pull_request_status"
+ },
+ "approve the pull request": {
+  "server": "github",
+  "query": "approve pull request review",
+  "pick": "github.create_pull_request_review"
+ },
+ "find examples of this function across github": {
+  "server": "github",
+  "query": "search code function examples",
+  "pick": "github.search_code"
+ },
+ "start a new branch on the remote for the hotfix": {
+  "server": "github",
+  "query": "create branch remote",
+  "pick": "github.create_branch"
+ },
+ "stage all my changes": {
+  "server": "git",
+  "query": "stage add all changes",
+  "pick": "git.git_add"
+ },
+ "unstage everything i added": {
+  "server": "git",
+  "query": "unstage reset",
+  "pick": "git.git_reset"
+ },
+ "what's in commit a1b2c3": {
+  "server": "git",
+  "query": "show commit",
+  "pick": "git.git_show"
+ },
+ "which branches do i have locally": {
+  "server": "git",
+  "query": "list branches local",
+  "pick": "git.git_branch"
+ },
+ "what's modified right now": {
+  "server": "git",
+  "query": "status modified working tree",
+  "pick": "git.git_status"
+ },
+ "go back to the previous page": {
+  "server": "playwright",
+  "query": "navigate back previous page",
+  "pick": "playwright.browser_navigate_back"
+ },
+ "type my email into the search box": {
+  "server": "playwright",
+  "query": "type text input search box",
+  "pick": "playwright.browser_type"
+ },
+ "pick India from the country dropdown": {
+  "server": "playwright",
+  "query": "select option dropdown",
+  "pick": "playwright.browser_select_option"
+ },
+ "wait until the spinner disappears": {
+  "server": "playwright",
+  "query": "wait for element hidden",
+  "pick": "playwright.browser_wait_for"
+ },
+ "close that popup alert": {
+  "server": "playwright",
+  "query": "handle dialog dismiss alert",
+  "pick": "playwright.browser_click"
+ },
+ "make the window phone sized": {
+  "server": "playwright",
+  "query": "resize viewport window size",
+  "pick": "playwright.browser_resize"
+ },
+ "upload my resume to the form": {
+  "server": "playwright",
+  "query": "file upload",
+  "pick": "playwright.browser_file_upload"
+ },
+ "why is my site loading so slowly": {
+  "server": "devtools",
+  "query": "performance trace network load slow",
+  "pick": "devtools.lighthouse_audit"
+ },
+ "check for a memory leak": {
+  "server": "devtools",
+  "query": "memory leak heap snapshot",
+  "pick": "devtools.take_heapsnapshot"
+ },
+ "hover over the menu": {
+  "server": "playwright",
+  "query": "hover",
+  "pick": "devtools.hover"
+ },
+ "run some js on the page": {
+  "server": "playwright",
+  "query": "evaluate javascript page",
+  "pick": "devtools.evaluate_script"
+ },
+ "who is in our notion workspace": {
+  "server": "notion",
+  "query": "list users workspace",
+  "pick": "notion.API-get-users"
+ },
+ "move that doc under the Archive page": {
+  "server": "notion",
+  "query": "move page parent",
+  "pick": "notion.API-move-page"
+ },
+ "get the notion page as markdown": {
+  "server": "notion",
+  "query": "get page markdown content",
+  "pick": "notion.API-retrieve-page-markdown"
+ },
+ "rename a notion page": {
+  "server": "notion",
+  "query": "update page title rename",
+  "pick": "notion.API-patch-page"
+ },
+ "when it is 9am in London what is it here": {
+  "server": "time",
+  "query": "convert timezone current time",
+  "pick": "time.convert_time"
+ },
+ "what does this article say https://example.com/post": {
+  "server": "fetch",
+  "query": "fetch url article",
+  "pick": "fetch.fetch"
+ },
+ "make a new table for expenses": {
+  "server": "sqlite",
+  "query": "create table",
+  "pick": "sqlite.create_table"
+ },
+ "how many orders came from Pune": {
+  "server": "sqlite",
+  "query": "query count orders city",
+  "pick": "sqlite.read_query"
+ },
+ "delete the cancelled rows": {
+  "server": "sqlite",
+  "query": "delete rows",
+  "pick": "sqlite.write_query"
+ },
+ "let's reason about this carefully before answering": {
+  "server": "thinking",
+  "query": "reason think sequential",
+  "pick": "thinking.sequentialthinking"
+ }
+}
