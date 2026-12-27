@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/a/folder"],
+      "exclude": ["delete_*"]
+    },
+    "git": {
+      "command": "uvx",
+      "args": ["--with", "mcp<2", "mcp-server-git"]
+    }
+  }
+}

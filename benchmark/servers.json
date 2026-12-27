@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem@2.6.0", "${BENCH_DIR}"]},
+    "memory": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory@2.2.4"]},
+    "thinking": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-sequential-thinking@2.2.2"]},
+    "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github@2025.4.8"]},
+    "playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@0.0.88"]},
+    "devtools": {"command": "npx", "args": ["-y", "chrome-devtools-mcp@1.17.0"]},
+    "notion": {"command": "npx", "args": ["-y", "@notionhq/notion-mcp-server@2.7.0"]},
+    "git": {"command": "uvx", "args": ["--with", "mcp<2", "mcp-server-git@2026.10.10"]},
+    "time": {"command": "uvx", "args": ["--with", "mcp<2", "mcp-server-time@2026.10.10"]},
+    "fetch": {"command": "uvx", "args": ["--with", "mcp<2", "mcp-server-fetch@2026.10.10"]},
+    "sqlite": {"command": "uvx", "args": ["--with", "mcp<2", "mcp-server-sqlite@2025.4.25", "--db-path", "${BENCH_DIR}/demo.db"]}
+  }
+}

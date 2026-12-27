@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""lean-mcp-proxy: put many MCP servers behind four small tools.
+
+    python lean_mcp_proxy.py servers.json
+
+search_tools      keyword search over tools
+describe_tool     full input schema of one tool; its `name` lists every tool there is
+call_tool         run it; repeated rows merged (DISTINCT), big results previewed (LIMIT)
+load_full_result  the whole result, only after the user says yes
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import secrets
+import sys
+from collections import Counter, OrderedDict
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from fnmatch import fnmatch
+from typing import Any
+
+import anyio
+import httpx2
+import mcp_types as types
+from mcp import Client, StdioServerParameters
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.lowlevel import Server
+from mcp.server.stdio import stdio_server
+from mcp_types.version import is_version_at_least
+
+from results import compact, estimate_tokens, shape
+from search import Index
+
+log = logging.getLogger("lean-mcp-proxy")
+
+MAX_SAVED_RESULTS = 20
+MRTR_VERSION = "2026-07-28"  # from this version, a server asks the user by returning InputRequiredResult
+
+
+# --------------------------------------------------------------------------- upstream servers
+
+
+def _expand(value: str) -> str:
+    """Fill ${VAR} from the environment, so that tokens stay out of the config file."""
+
+    def lookup(match: re.Match[str]) -> str:
+        if match[1] not in os.environ:
+            raise ValueError(f"environment variable {match[1]} is not set")
+        return os.environ[match[1]]
+
+    return re.sub(r"\$\{(\w+)\}", lookup, value)
+
+
+def _reason(exc: BaseException) -> str:
+    while nested := getattr(exc, "exceptions", None):  # unwrap exception groups
+        exc = nested[0]
+    return f"{type(exc).__name__}: {exc}"
+
+
+@asynccontextmanager
+async def _open(spec: dict[str, Any], timeout: float):
+    if "url" in spec:
+        headers = {k: _expand(v) for k, v in spec.get("headers", {}).items()}
+        async with httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=300)) as http:
+            transport = streamable_http_client(_expand(spec["url"]), http_client=http)
+            async with Client(transport, read_timeout_seconds=timeout) as client:
+                yield client
+    else:
+        params = StdioServerParameters(
+            command=spec["command"],
+            args=[_expand(a) for a in spec.get("args", [])],
+            env={k: _expand(v) for k, v in spec.get("env", {}).items()} or None,
+            cwd=spec.get("cwd"),
+        )
+        async with Client(params, read_timeout_seconds=timeout) as client:
+            yield client
+
+
+async def _all_tools(client: Client) -> list[types.Tool]:
+    tools: list[types.Tool] = []
+    cursor = None
+    while True:
+        page = await client.list_tools(cursor=cursor)
+        tools.extend(page.tools)
+        cursor = page.next_cursor
+        if not cursor:
+            return tools
+
+
+@asynccontextmanager
+async def connect(specs: dict[str, dict[str, Any]], timeout: float):
+    """Start every server in parallel. A server that fails is logged and skipped."""
+    connected: dict[str, tuple[Client, list[types.Tool]]] = {}
+    stop = anyio.Event()
+
+    async def hold(name: str, spec: dict[str, Any], ready: anyio.Event) -> None:
+        try:
+            async with _open(spec, timeout) as client:
+                connected[name] = (client, await _all_tools(client))
+                ready.set()
+                await stop.wait()
+        except Exception as exc:
+            connected.pop(name, None)
+            log.warning("server %r unavailable: %s", name, _reason(exc))
+        finally:
+            ready.set()
+
+    async with anyio.create_task_group() as group:
+        waiting = []
+        for name, spec in specs.items():
+            ready = anyio.Event()
+            waiting.append(ready)
+            group.start_soon(hold, name, spec, ready)
+        for ready in waiting:
+            await ready.wait()
+        try:
+            yield {name: connected[name] for name in specs if name in connected}
+        finally:
+            stop.set()
+
+
+# --------------------------------------------------------------------------- the proxy
+
+
+@dataclass
+class Entry:
+    client: Client
+    tool: types.Tool
+
+
+@dataclass
+class Saved:
+    name: str
+    content: list[Any]
+    is_error: bool
+    tokens: int
+
+
+def _text(message: str, *, error: bool = False) -> types.CallToolResult:
+    return types.CallToolResult(content=[types.TextContent(type="text", text=message)], is_error=error)
+
+
+def _summary(name: str, tool: types.Tool) -> str:
+    """One line: name(required, optional?) - first sentence."""
+    props = list(tool.input_schema.get("properties", {}))
+    required = set(tool.input_schema.get("required", []))
+    ordered = sorted(props, key=lambda p: p not in required)
+    args = [p if p in required else f"{p}?" for p in ordered[:6]]
+    if len(ordered) > 6:
+        args.append("...")
+    first = (tool.description or "").strip().split("\n")[0].split(". ")[0]
+    if len(first) > 110:
+        first = first[:107] + "..."
+    return f"{name}({', '.join(args)}) - {first}"
+
+
+class Proxy:
+    def __init__(
+        self,
+        servers: dict[str, tuple[Client, list[types.Tool]]],
+        specs: dict[str, dict[str, Any]],
+        *,
+        threshold: int = 2000,
+        ratio: float = 0.1,
+        names_budget: int = 3000,
+    ):
+        self.names_budget = names_budget
+        self.threshold = threshold
+        self.ratio = ratio
+        self.saved: OrderedDict[str, Saved] = OrderedDict()
+        self.catalog: dict[str, Entry] = {}
+        meta: dict[str, tuple[str, str, list[str]]] = {}
+        for server, (client, tools) in servers.items():
+            excluded = specs[server].get("exclude", [])
+            for tool in tools:
+                if any(fnmatch(tool.name, pattern) for pattern in excluded):
+                    continue
+                name = f"{server}.{tool.name}"
+                self.catalog[name] = Entry(client, tool)
+                meta[name] = (server, tool.description or "", list(tool.input_schema.get("properties", {})))
+        self.index = Index(meta)
+        self.servers = Counter(name for name, _, _ in meta.values())
+
+    def listed_names(self) -> list[str]:
+        """Every tool name, or [] if listing them would cost more than the budget.
+
+        A model matches "get rid of that file" to delete_file far better than keyword search does.
+        """
+        names = list(self.catalog)
+        return names if estimate_tokens(compact(names)) <= self.names_budget else []
+
+    # -- the four tool definitions: everything the model sees up front
+
+    def tools(self) -> list[types.Tool]:
+        connected = ", ".join(f"{s} ({n})" for s, n in self.servers.items()) or "none"
+        read_only = types.ToolAnnotations(read_only_hint=True)
+
+        def obj(required: list[str], **props: dict[str, Any]) -> dict[str, Any]:
+            return {"type": "object", "properties": props, "required": required}
+
+        string = {"type": "string"}
+        names = self.listed_names()
+        if names:
+            find = "Keyword search over tool descriptions, if the names in describe_tool don't settle it."
+            about = "Full description and input schema of one tool. `name` lists every available tool."
+            name = {"type": "string", "enum": names}
+        else:
+            find = "Find tools by keywords, e.g. 'create pull request'. Pass only `server` to list all its tool names."
+            about = "Full description and input schema of one tool."
+            name = string
+        return [
+            types.Tool(
+                name="search_tools",
+                description=f"{find} Servers: {connected}.",
+                input_schema=obj([], query=string, server=string, limit={"type": "integer"}),
+                annotations=read_only,
+            ),
+            types.Tool(
+                name="describe_tool",
+                description=about,
+                input_schema=obj(["name"], name=name),
+                annotations=read_only,
+            ),
+            types.Tool(
+                name="call_tool",
+                description=(
+                    "Run a tool, named server.tool. Prefer the tool's own limit/filter arguments. "
+                    "Repeated rows are merged (distinct=false for exact text); large results return a preview."
+                ),
+                input_schema=obj(["name"], name=string, arguments={"type": "object"}, distinct={"type": "boolean"}),
+            ),
+            types.Tool(
+                name="load_full_result",
+                description="Load a previewed result in full. Ask the user before calling.",
+                input_schema=obj(
+                    ["result_id"],
+                    result_id=string,
+                    user_confirmed={"type": "boolean", "description": "true only after the user said yes"},
+                ),
+                annotations=read_only,
+                # Client hint (not shown to the model): let Claude Code take a large confirmed result inline.
+                _meta={"anthropic/maxResultSizeChars": 500_000},
+            ),
+        ]
+
+    # -- handlers
+
+    def resolve(self, name: str) -> str | None:
+        if name in self.catalog:
+            return name
+        matches = [n for n, e in self.catalog.items() if e.tool.name == name]
+        return matches[0] if len(matches) == 1 else None
+
+    async def on_list_tools(self, ctx: Any, params: Any) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=self.tools())
+
+    async def on_call_tool(self, ctx: Any, params: types.CallToolRequestParams):
+        args = params.arguments or {}
+        if params.name == "search_tools":
+            return self.search(args)
+        if params.name == "describe_tool":
+            return self.describe(args)
+        if params.name == "call_tool":
+            return await self.call(args)
+        if params.name == "load_full_result":
+            return await self.load(ctx, params, args)
+        return _text(f"Unknown tool {params.name!r}.", error=True)
+
+    def search(self, args: dict[str, Any]) -> types.CallToolResult:
+        query = str(args.get("query") or "").strip()
+        server = args.get("server") or None
+        if server is not None and server not in self.servers:
+            return _text(f"Unknown server. Servers: {', '.join(self.servers)}.", error=True)
+        if not query:
+            if server is None:
+                return _text("Pass a query, or a server to list its tools.", error=True)
+            names = ", ".join(n.removeprefix(f"{server}.") for n in self.catalog if n.startswith(f"{server}."))
+            return _text(f"Tools of {server} (call as {server}.<name>): {names}")
+        limit = args.get("limit")
+        limit = min(max(limit, 1), 20) if isinstance(limit, int) else 8
+        hits = self.index.search(query, limit, server)
+        if not hits:
+            return _text("No matching tools. Try other words, or pass only `server` to list its tools.")
+        return _text("\n".join(_summary(n, self.catalog[n].tool) for n in hits))
+
+    def describe(self, args: dict[str, Any]) -> types.CallToolResult:
+        name = self.resolve(str(args.get("name", "")))
+        if name is None:
+            return _text("Unknown tool. Use search_tools to get the exact name.", error=True)
+        tool = self.catalog[name].tool
+        return _text(compact({"name": name, "description": tool.description, "input_schema": tool.input_schema}))
+
+    async def call(self, args: dict[str, Any]) -> types.CallToolResult:
+        name = self.resolve(str(args.get("name", "")))
+        if name is None:
+            return _text("Unknown tool. Use search_tools to get the exact name.", error=True)
+        entry = self.catalog[name]
+        try:
+            result = await entry.client.call_tool(entry.tool.name, args.get("arguments") or {})
+        except Exception as exc:  # protocol or transport failure upstream
+            return _text(f"{name} failed: {exc}", error=True)
+
+        texts = [c.text for c in result.content if isinstance(c, types.TextContent)]
+        others = [c for c in result.content if not isinstance(c, types.TextContent)]
+        if result.structured_content is not None:
+            structured = compact(result.structured_content)
+            if len(structured) > 2 * sum(map(len, texts)):  # the data is only in structured_content
+                texts = [structured]
+
+        shaped = shape(texts, dedupe=args.get("distinct") is not False, threshold=self.threshold, ratio=self.ratio)
+        if shaped is None:  # small and not repetitive: pass through unchanged
+            return types.CallToolResult(
+                content=result.content,
+                structured_content=result.structured_content,
+                is_error=result.is_error,
+            )
+
+        text = shaped.text
+        if shaped.is_preview:
+            result_id = f"r_{secrets.token_hex(4)}"
+            full = [types.TextContent(type="text", text=shaped.full), *others]
+            self.saved[result_id] = Saved(name, full, bool(result.is_error), estimate_tokens(shaped.full))
+            while len(self.saved) > MAX_SAVED_RESULTS:
+                self.saved.popitem(last=False)
+            text += (
+                f"\n[PREVIEW: first {shaped.shown:,} of {shaped.total:,} {shaped.unit}. "
+                f'Full result (~{estimate_tokens(shaped.full):,} tokens) saved as result_id="{result_id}". '
+                "This is partial data, so don't conclude anything is absent. "
+                "If you need the rest, ask the user first, then call load_full_result.]"
+            )
+        # structured_content is dropped on purpose: it would carry the full data past the limit.
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=text), *others], is_error=result.is_error
+        )
+
+    async def load(self, ctx: Any, params: types.CallToolRequestParams, args: dict[str, Any]):
+        saved = self.saved.get(str(args.get("result_id", "")))
+        if saved is None:
+            return _text("Unknown or expired result_id. Run the tool again.", error=True)
+
+        capabilities = ctx.session.client_capabilities
+        elicitation = capabilities.elicitation if capabilities else None
+        if elicitation is not None and (elicitation.form is not None or elicitation.url is None):
+            # The client can ask the person directly, so the model's say-so is not used.
+            message = f"Load the full result of {saved.name} (~{saved.tokens:,} tokens) into the model's context?"
+            schema: dict[str, Any] = {"type": "object", "properties": {}}
+            if is_version_at_least(ctx.protocol_version, MRTR_VERSION):
+                answer = (params.input_responses or {}).get("confirm")
+                if answer is None:
+                    question = types.ElicitRequest(
+                        params=types.ElicitRequestFormParams(message=message, requested_schema=schema)
+                    )
+                    return types.InputRequiredResult(input_requests={"confirm": question})
+            else:
+                answer = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+            if answer.action != "accept":
+                return _text("The user did not approve loading the full result. Work with the preview.")
+        elif args.get("user_confirmed") is not True:
+            return _text(
+                f"Not loaded. Ask the user whether to load the full result (~{saved.tokens:,} tokens). "
+                "Call again with user_confirmed=true only if they say yes."
+            )
+        return types.CallToolResult(content=saved.content, is_error=saved.is_error)
+
+    def server(self) -> Server:
+        servers = ", ".join(self.servers) or "none"
+        # Clients that defer tool definitions show only this text and the four names at first.
+        how = (
+            "describe_tool's `name` lists every tool: pick one, check its arguments there, then run it with call_tool."
+            if self.listed_names()
+            else "Use search_tools, then call_tool (describe_tool if arguments are unclear)."
+        )
+        return Server(
+            "lean-mcp-proxy",
+            version="0.1.0",
+            instructions=f"Gives access to the tools of these servers: {servers}. {how}",
+            on_list_tools=self.on_list_tools,
+            on_call_tool=self.on_call_tool,
+        )
+
+
+# --------------------------------------------------------------------------- entry point
+
+
+def load_config(path: str) -> dict[str, dict[str, Any]]:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    specs = data.get("mcpServers", data)  # same shape as Claude Desktop / .mcp.json
+    if not specs or not all(isinstance(s, dict) and ("command" in s or "url" in s) for s in specs.values()):
+        raise SystemExit(f"{path}: expected {{'mcpServers': {{name: {{command|url ...}}}}}}")
+    return specs
+
+
+async def serve(options: argparse.Namespace) -> None:
+    specs = load_config(options.config)
+    async with connect(specs, options.timeout) as servers:
+        proxy = Proxy(
+            servers, specs, threshold=options.threshold, ratio=options.ratio, names_budget=options.names_budget
+        )
+        log.info("%d tools from %d of %d servers", len(proxy.catalog), len(servers), len(specs))
+        server = proxy.server()
+        async with stdio_server() as (read, write):
+            await server.run(read, write, server.create_initialization_options())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("config", help="JSON file with mcpServers")
+    parser.add_argument("--threshold", type=int, default=2000, help="preview results larger than this many tokens")
+    parser.add_argument("--ratio", type=float, default=0.1, help="share of rows shown in a preview")
+    parser.add_argument(
+        "--names-budget", type=int, default=3000, help="list all tool names up front if they fit in this many tokens"
+    )
+    parser.add_argument("--timeout", type=float, default=120, help="seconds to wait for an upstream server")
+    options = parser.parse_args()
+    if not 0 < options.ratio <= 1:
+        parser.error("--ratio must be between 0 and 1")
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(message)s")
+    log.setLevel(logging.INFO)  # stdout belongs to the protocol
+    anyio.run(serve, options)
+
+
+if __name__ == "__main__":
+    main()
