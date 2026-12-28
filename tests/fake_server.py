@@ -4,6 +4,7 @@ import json
 import sys
 
 from mcp.server.mcpserver import MCPServer
+from mcp_types import ToolAnnotations
 
 mcp = MCPServer("fake")
 
@@ -44,6 +45,14 @@ def explode() -> str:
 def delete_everything() -> str:
     """Delete all data."""
     return "deleted"
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+def app_log() -> str:
+    """Return the application log."""
+    lines = [f"2026-01-01T10:{i // 60:02}:{i % 60:02} request {i} handled in 12ms" for i in range(600)]
+    lines[400] = "2026-01-01T10:06:40 ERROR disk full"
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

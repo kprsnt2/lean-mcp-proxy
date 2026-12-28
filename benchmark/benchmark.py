@@ -46,6 +46,11 @@ def tokens(texts: list[str]) -> list[int]:
     return json.loads(done.stdout)
 
 
+def joined(result) -> str:
+    """Every text block the model would read."""
+    return "\n".join(c.text for c in result.content if c.type == "text")
+
+
 def definition(tool) -> str:
     return compact({"name": tool.name, "description": tool.description, "input_schema": tool.input_schema})
 
@@ -54,7 +59,7 @@ def synthetic_log() -> str:
     lines = []
     for minute in range(40):
         lines.append(f"2026-12-27T10:{minute:02d}:00 INFO batch {minute} started")
-        lines += ["WARN connection refused, retrying in 1s"] * 25
+        lines += [f"2026-12-27T10:{minute:02d}:{second:02d} WARN connection refused, retrying in 1s" for second in range(1, 26)]
         lines.append(f"2026-12-27T10:{minute:02d}:59 INFO batch {minute} finished")
     return "\n".join(lines)
 
@@ -86,7 +91,7 @@ async def main(repo: str | None) -> None:
         instructions = proxy.server().instructions or ""
         lean = sum(tokens([definition(t) for t in proxy.tools()] + [instructions]))
         print(f"| **All, loaded directly** | **{len(proxy.catalog)}** | **{direct:,}** |")
-        print(f"| **Through the proxy** | **4** | **{lean:,}** |\n")
+        print(f"| **Through the proxy** | **{len(proxy.tools())}** | **{lean:,}** |\n")
         bare = Proxy(servers, specs, names_budget=0)
         without = sum(tokens([definition(t) for t in bare.tools()] + [bare.server().instructions]))
         named = bool(proxy.listed_names())
@@ -144,11 +149,16 @@ async def main(repo: str | None) -> None:
             raw = await entry.client.call_tool(entry.tool.name, arguments)
             lean_result = await proxy.call({"name": name, "arguments": arguments})
             if raw.is_error or lean_result.is_error:
-                raise SystemExit(f"{label}: {raw.content[0].text[:200]}")
-            before, after = tokens([raw.content[0].text, lean_result.content[0].text])
-            text = lean_result.content[0].text
-            how = ["distinct (nothing lost)"] if "[repeated " in text or "[DISTINCT" in text else []
-            how += [f"preview of first {proxy.ratio:.0%}"] if "[PREVIEW" in text else []
+                raise SystemExit(f"{label}: {joined(raw)[:200]}")
+            text = joined(lean_result)
+            before, after = tokens([joined(raw), text])
+            how = []
+            if "times in between are not shown" in text:
+                how.append("distinct (in-between times dropped)")
+            elif "[repeated " in text or "[DISTINCT" in text:
+                how.append("distinct (nothing lost)")
+            if "[PREVIEW: " in text:
+                how.append("preview: " + text.split("[PREVIEW: ")[1].split(".")[0])
             print(f"| {label} | {before:,} | {after:,} | {1 - after / before:.0%} | {', '.join(how)} |")
 
 

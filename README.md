@@ -1,108 +1,189 @@
 # lean-mcp-proxy
 
-Put many MCP servers behind four small tools. The model sees every tool's name, loads a tool's full definition only when it needs it, and reads large or repetitive results in a much shorter form.
+Put many MCP servers behind a few small tools. The model sees every tool's name, loads a tool's full definition only when it needs it, and reads large or repetitive results in a much shorter form.
 
 ```
 MCP client  <──>  lean-mcp-proxy  <──>  filesystem, git, GitHub, Notion, ...
-(sees 4 tools)    names · DISTINCT · LIMIT
+(sees 5 tools)    names · DISTINCT · LIMIT
 ```
+
+## Use it with the MCP servers you already have
+
+There is nothing to host and no code to paste into a chat. The proxy runs on your computer and your app starts it, like any local MCP server. You need [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
+**1. Move your servers into a file.** Create `servers.json` with the `mcpServers` block from your app's config, unchanged:
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/you/projects"]},
+    "github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "..."}}
+  }
+}
+```
+
+**2. In your app, replace those entries with the proxy.**
+
+Claude Desktop (Settings → Developer → Edit Config):
+
+```json
+{
+  "mcpServers": {
+    "lean": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/kprsnt2/lean-mcp-proxy", "lean-mcp-proxy", "/Users/you/servers.json"]
+    }
+  }
+}
+```
+
+Claude Code:
+
+```bash
+claude mcp add lean -- uvx --from git+https://github.com/kprsnt2/lean-mcp-proxy lean-mcp-proxy /path/to/servers.json
+```
+
+ChatGPT desktop app and Codex, which share one config (the app also has Settings → MCP servers → Add server):
+
+```bash
+codex mcp add lean -- uvx --from git+https://github.com/kprsnt2/lean-mcp-proxy lean-mcp-proxy /path/to/servers.json
+```
+
+Cursor, VS Code and other apps that run local MCP servers take the same command and arguments.
+
+**3. Restart the app** (quit it fully), then ask for something one of your servers can do. The first start is slower while packages download.
+
+If it doesn't start:
+
+- A desktop app can't find `uvx`: use its full path, from `which uvx` (macOS, Linux) or `where uvx` (Windows).
+- One server is missing: it failed to start. The reason is in the app's MCP log.
+- Use absolute paths.
+
+`servers.json` may hold tokens, so keep it private. The command above installs from `main`; to stay on a version you have read, add the commit: `git+https://github.com/kprsnt2/lean-mcp-proxy@<commit>`.
+
+### What works
+
+| Your setup | Works? |
+|---|---|
+| Local servers (`command`) | Yes |
+| Remote servers that take a token in a header (`url`, `headers`) | Yes |
+| Remote servers that sign you in through the browser (OAuth) | No |
+| Older SSE servers | No |
+| Connectors added inside claude.ai or ChatGPT | No, they aren't in a file the proxy can read |
+| claude.ai (web, mobile) and ChatGPT on the web | No. They only reach servers on the internet, and the proxy runs locally |
+
+### Should it be hosted?
+
+Not for Claude Desktop, Claude Code, the ChatGPT desktop app or Codex: run it locally. Only the web and mobile apps would need a hosted server, and the proxy can't be one yet, because it has no HTTP mode and no sign-in. A hosted copy would hold your servers' tokens, so anyone who reached it could use your accounts. If that is added later, it should be one private copy per person.
 
 ## Results
 
-Measured on 11 real MCP servers with 162 tools. Token counts use the `o200k_base` tokenizer, so they are estimates for other models.
+Token counts use the `o200k_base` tokenizer, so they are estimates for other models.
+
+### 11 real MCP servers, 162 tools
 
 **Tool definitions**
 
 | What is in context | Tokens | Saved |
 |---|---|---|
 | All 162 tools loaded directly | 40,435 | |
-| The proxy's 4 tools, including all 162 names | 1,248 | 97% |
-| After reading 1 tool's definition | 1,466 | 96% |
-| After reading 5 | 2,340 | 94% |
-| After reading 10 | 3,431 | 92% |
+| The proxy's 5 tools, including all 162 names | 1,376 | 97% |
+| After reading 1 tool's definition | 1,612 | 96% |
+| After reading 5 | 2,558 | 94% |
+| After reading 10 | 3,741 | 91% |
 
 **Tool results**
 
 | Case | Direct | Proxy | Saved | How |
 |---|---|---|---|---|
-| SQL, 600 rows | 11,402 | 844 | 93% | preview of first 10% |
+| SQL, 600 rows | 11,402 | 857 | 92% | first 10% of rows |
 | SQL, 600 rows with 6 distinct values | 7,802 | 100 | 99% | DISTINCT, nothing lost |
-| `git log`, 200 commits | 15,913 | 1,698 | 89% | preview of first 10% |
-| 133 KB Python source file | 30,899 | 2,869 | 91% | preview of first 10% |
-| Log with retry spam (synthetic) | 12,439 | 2,159 | 83% | DISTINCT, nothing lost |
+| `git log`, 200 commits | 15,913 | 1,726 | 89% | first and last 5% of lines |
+| 133 KB Python source file | 30,899 | 2,680 | 91% | first and last 5% of lines |
+| Log with retry spam (synthetic) | 24,439 | 434 | 98% | DISTINCT ignoring timestamps, then first and last 5% |
 
-A preview saves tokens only if it is enough. Loading the full result afterwards costs the preview plus the full result.
+A preview saves tokens only if it is enough. Reading more costs what you read on top of the preview.
 
-**Finding the right tool**, on 47 requests in everyday words such as "get rid of the old temp file":
+### A very large server: Microsoft 365
+
+[`@softeria/ms-365-mcp-server`](https://www.npmjs.com/package/@softeria/ms-365-mcp-server) 0.208.1, tool definitions only (reading real results needs a sign-in):
+
+| Server setting | Tools | Direct | Through the proxy |
+|---|---|---|---|
+| `--preset mail` | 55 | 64,423 | 804 |
+| default | 203 | 247,059 | 1,915 |
+| `--org-mode` | 392 | 514,248 | 3,456 |
+
+With the names in front of it, Claude Haiku picked the right tool for all of 24 test requests, at 55 tools and at 392. The requests were written after seeing the names, and each size was run once. This server also has a `--discovery` mode of its own, which is smaller still up front (928 tokens) if it is the only server you use.
+
+### The kprsnt.in MCP servers
+
+Two servers with 22 tools, run locally from the site's repository:
+
+- Tool definitions: 2,563 → 614 tokens.
+- 21 read-only calls: 34,597 → 13,523 tokens (61% less). The five large results were previewed, for example `get_hiring_evidence` 6,319 → 703 and `get_my_resume` 4,188 → 471. The other 16 passed through unchanged.
+
+### Finding the right tool
+
+47 requests in everyday words, such as "get rid of the old temp file", against the 162 tools:
 
 | | All tools loaded directly | Proxy, search only (`--names-budget 0`) | Proxy, names listed (default) |
 |---|---|---|---|
-| Tool definitions in context | 40,435 tokens | 343 tokens | 1,248 tokens |
-| Added for each new tool used | nothing | about 350 tokens (search + definition) | about 220 tokens (definition) |
+| Tool definitions in context | 40,435 tokens | 471 tokens | 1,376 tokens |
+| Added for each new tool used | nothing | about 370 tokens (search + definition) | about 240 tokens (definition) |
 | Right tool on the first try | not measured | 42 of 47 (89%) | 46 of 47 (98%) |
 | Right tool among the 8 search results | | 47 of 47 (100%) | |
 
 Both proxy columns are single runs of Claude Haiku. With search only, it saw the search tool's description, wrote one search per request and could narrow it to one server. With names listed, it saw the names and picked one. Keyword search does much worse when given a request word for word (40% first, 70% in the top 8), so the model's choice of words matters.
 
-Listing the names buys a better first pick and costs about 900 tokens up front. It works out cheaper only in sessions that use seven or more different tools.
+Listing the names buys a better first pick and costs about 900 tokens up front. It works out cheaper only in sessions that use seven or more different tools. The requests were not used to tune anything, but the author of the code wrote them. This measures picking a tool, not finishing a task.
 
-The requests were not used to tune anything, but the author of the code wrote them. This measures picking a tool, not finishing a task.
-
-## The four tools
+## The tools
 
 | Tool | What it does |
 |---|---|
 | `search_tools` | Keyword search (BM25), as a fallback. With only `server`, lists that server's tool names. |
-| `describe_tool` | Full input schema of one tool. Its `name` field is an `enum` of every tool. |
+| `describe_tool` | Input schema and annotations of one tool. Its `name` field is an `enum` of every tool. |
 | `call_tool` | Runs a tool, then applies DISTINCT and LIMIT to the result. |
-| `load_full_result` | Returns a previewed result in full, after the user agrees. |
+| `call_readonly_tool` | The same, only for tools their server marks read-only. Listed when there are any. |
+| `load_full_result` | Reads more of a previewed result: a part of it, or all of it once you agree. |
 
-**Names up front:** the names are listed while they fit in `--names-budget` (default 3,000 tokens, estimated at 4 characters per token, which is room for a few hundred tools). Past that, or with `--names-budget 0`, the definitions drop to about 350 tokens and the model finds tools by keyword search instead.
+**Names up front:** the names are listed while they fit in `--names-budget` (default 8,000 tokens, room for about a thousand tools). Past that, or with `--names-budget 0`, the model finds tools by keyword search.
 
-**DISTINCT** merges identical rows, list items or text blocks and keeps a count. In plain text only back-to-back repeated lines are merged, so code and logs keep their order. It is skipped when it would save little. Pass `distinct: false` to get exact text.
+**DISTINCT** merges identical rows, list items or text blocks and keeps a count. In plain text only back-to-back repeated lines are merged, so code and logs keep their order. Lines that differ only in a leading timestamp (`2026-12-28T10:00:00 ...`) are merged too: the first line, the count and the last time are kept, the times in between are not. It is skipped when it would save little. Pass `distinct: false` to get exact text.
 
-**LIMIT** applies when a result is still over about 2,000 tokens. The model gets the first 10% (whole rows where possible) and a `result_id`.
+**LIMIT** applies when a result is still over about 2,000 tokens, and gives the model a `result_id`:
 
-**Confirmation:** if the client supports MCP elicitation, the proxy asks the user directly. If it doesn't, the model is told to ask and to send `user_confirmed: true`. In that case the proxy has to trust the model.
+- Lists of rows: the first 10%.
+- Plain text: the first and last 5% of lines, because errors are usually at the end.
+- Other JSON: long strings and lists are cut short and marked with `…`, and it stays valid JSON.
 
-## Quick start
+The data comes in the first text block. What was merged or cut is said in a second one.
 
-```bash
-git clone https://github.com/kprsnt2/lean-mcp-proxy
-cd lean-mcp-proxy
-pip install -r requirements.txt
-cp servers.example.json servers.json      # then edit it
-```
+**Reading more:** `load_full_result` takes `grep` (a regular expression), `offset` and `limit`, or `tail`. Parts are free up to about 2,000 tokens per result. Beyond that, and for the whole result, you are asked first.
 
-Add the proxy to your client instead of the individual servers:
+**Confirmation:** if the client supports MCP elicitation, the proxy asks you directly. If it doesn't, the model is told to ask and to send `user_confirmed: true`. In that case the proxy has to trust the model.
 
-```json
-{"mcpServers": {"lean": {"command": "python", "args": ["/path/lean_mcp_proxy.py", "/path/servers.json"]}}}
-```
-
-For Claude Code: `claude mcp add lean -- python /path/lean_mcp_proxy.py /path/servers.json`
-
-The first start can be slow while `npx` or `uvx` download packages.
-
-### Configuration
+## Configuration
 
 `servers.json` uses the usual `mcpServers` shape.
 
 - Local servers: `command`, `args`, `env`, `cwd`
 - HTTP servers: `url`, `headers`
 - `exclude`: tool name patterns to hide, such as `["delete_*"]`
-- `${VAR}` in `args`, `env`, `url` and `headers` is read from the environment, so tokens stay out of the file
+- `${VAR}` in `args`, `env`, `url` and `headers` is read from the proxy's environment, so tokens can stay out of the file (set them under `env` in the app's entry for the proxy)
 
 Local servers get a minimal environment. List anything else they need under `env`.
 
-Options: `--threshold 2000` (tokens before previewing), `--ratio 0.1` (share shown), `--names-budget 3000` (see above), `--timeout 120` (seconds).
+Options, after the file name: `--threshold 2000` (tokens before previewing), `--ratio 0.1` (share shown), `--names-budget 8000` (see above), `--timeout 120` (seconds).
 
 ## Before you rely on it
 
-- **Permissions get coarser.** Your client sees one `call_tool`, so "always allow" covers every tool behind it, including destructive ones. Hide those with `exclude`.
-- **Upstream transfer is unchanged.** Servers still send the full result to the proxy. The saving is in what the client and model receive.
+- **Permissions get coarser.** Your app sees `call_tool` and `call_readonly_tool`, not the tools behind them. Auto-approving `call_readonly_tool` trusts each server's own `readOnlyHint`. Auto-approving `call_tool` covers every tool behind it, including destructive ones, so hide those with `exclude`.
+- **Upstream transfer is unchanged.** Servers still send the full result to the proxy. The saving is in what the app and model receive.
 - **A preview is partial data.** Use the tool's own filters where it has them.
-- **Some clients already load tools on demand** (Claude Code does by default). There the definition savings matter much less.
+- **Token limits are estimates.** The proxy weighs characters by kind, which is rougher for non-Latin scripts.
+- **Some apps already load tools on demand** (Claude Code does by default). There the definition savings matter much less, and shorter results are the main gain.
 
 Other tool-search proxies exist. This one aims to be small and readable, with result shrinking built in.
 
@@ -113,18 +194,23 @@ Other tool-search proxies exist. This one aims to be small and readable, with re
 - Images and embedded resources pass through unchanged
 - The fallback search is keyword-based, with a small synonym list and no embeddings
 - The last 20 previewed results are kept in memory
+- Python-style rows (`[{'id': 1}, ...]`) over 1 MB are treated as text, to avoid using a lot of memory
 
-## Tests and benchmark
+## Development
 
 ```bash
-pip install pytest && python -m pytest
+git clone https://github.com/kprsnt2/lean-mcp-proxy
+cd lean-mcp-proxy
+pip install -r requirements.txt pytest
+python -m pytest
+python lean_mcp_proxy.py servers.example.json   # after editing it
 
 # benchmark: needs Node 24+ and uv; downloads the servers on first run
 (cd benchmark && npm install)
 python benchmark/benchmark.py /path/to/a/git/repo
 ```
 
-The script reproduces the token and search numbers. It scores the recorded Haiku answers in `benchmark/haiku_heldout.json` but does not call a model.
+The benchmark script reproduces the numbers for the 162 tools. It scores the recorded Haiku answers in `benchmark/haiku_heldout.json` but does not call a model.
 
 Tested with Python 3.13 and MCP Python SDK 2.3.0. The `git log` row used the `modelcontextprotocol/python-sdk` repository at commit `528341b`.
 

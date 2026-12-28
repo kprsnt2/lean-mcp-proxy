@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""lean-mcp-proxy: put many MCP servers behind four small tools.
+"""lean-mcp-proxy: put many MCP servers behind a few small tools.
 
     python lean_mcp_proxy.py servers.json
 
 search_tools      keyword search over tools
 describe_tool     full input schema of one tool; its `name` lists every tool there is
 call_tool         run it; repeated rows merged (DISTINCT), big results previewed (LIMIT)
-load_full_result  the whole result, only after the user says yes
+call_readonly_tool  the same, only for tools their server marks read-only (when there are any)
+load_full_result  parts of a previewed result (grep, offset/limit, tail), or all of it
+                  after the user says yes
 """
 
 from __future__ import annotations
@@ -33,7 +35,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 from mcp_types.version import is_version_at_least
 
-from results import compact, estimate_tokens, shape
+from results import compact, estimate_tokens, part, shape
 from search import Index
 
 log = logging.getLogger("lean-mcp-proxy")
@@ -43,6 +45,19 @@ MRTR_VERSION = "2026-07-28"  # from this version, a server asks the user by retu
 
 
 # --------------------------------------------------------------------------- upstream servers
+
+
+def leave_own_environment() -> None:
+    """Take the proxy's own environment off PATH.
+
+    uvx and pipx put it first, and a server configured to run "python" must get the
+    same Python as it would without the proxy.
+    """
+    if sys.prefix == sys.base_prefix:
+        return
+    own = os.path.realpath(os.path.dirname(sys.executable))
+    paths = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join(p for p in paths if os.path.realpath(p) != own)
 
 
 def _expand(value: str) -> str:
@@ -137,8 +152,10 @@ class Entry:
 class Saved:
     name: str
     content: list[Any]
+    body: str  # the text of it, for reading parts
     is_error: bool
     tokens: int
+    used: int = 0  # tokens of parts already read without asking the user
 
 
 def _text(message: str, *, error: bool = False) -> types.CallToolResult:
@@ -167,7 +184,7 @@ class Proxy:
         *,
         threshold: int = 2000,
         ratio: float = 0.1,
-        names_budget: int = 3000,
+        names_budget: int = 8000,
     ):
         self.names_budget = names_budget
         self.threshold = threshold
@@ -194,7 +211,11 @@ class Proxy:
         names = list(self.catalog)
         return names if estimate_tokens(compact(names)) <= self.names_budget else []
 
-    # -- the four tool definitions: everything the model sees up front
+    def is_read_only(self, name: str) -> bool:
+        annotations = self.catalog[name].tool.annotations
+        return bool(annotations and annotations.read_only_hint)
+
+    # -- the tool definitions: everything the model sees up front
 
     def tools(self) -> list[types.Tool]:
         connected = ", ".join(f"{s} ({n})" for s, n in self.servers.items()) or "none"
@@ -204,6 +225,8 @@ class Proxy:
             return {"type": "object", "properties": props, "required": required}
 
         string = {"type": "string"}
+        integer = {"type": "integer"}
+        run = obj(["name"], name=string, arguments={"type": "object"}, distinct={"type": "boolean"})
         names = self.listed_names()
         if names:
             find = "Keyword search over tool descriptions, if the names in describe_tool don't settle it."
@@ -213,11 +236,11 @@ class Proxy:
             find = "Find tools by keywords, e.g. 'create pull request'. Pass only `server` to list all its tool names."
             about = "Full description and input schema of one tool."
             name = string
-        return [
+        tools = [
             types.Tool(
                 name="search_tools",
                 description=f"{find} Servers: {connected}.",
-                input_schema=obj([], query=string, server=string, limit={"type": "integer"}),
+                input_schema=obj([], query=string, server=string, limit=integer),
                 annotations=read_only,
             ),
             types.Tool(
@@ -232,21 +255,41 @@ class Proxy:
                     "Run a tool, named server.tool. Prefer the tool's own limit/filter arguments. "
                     "Repeated rows are merged (distinct=false for exact text); large results return a preview."
                 ),
-                input_schema=obj(["name"], name=string, arguments={"type": "object"}, distinct={"type": "boolean"}),
+                input_schema=run,
             ),
+        ]
+        # A tool of its own, so that a client can auto-approve reads and still ask before writes.
+        if any(map(self.is_read_only, self.catalog)):
+            tools.append(
+                types.Tool(
+                    name="call_readonly_tool",
+                    description="Like call_tool, only for tools whose describe_tool annotations have readOnlyHint.",
+                    input_schema=run,
+                    annotations=read_only,
+                )
+            )
+        tools.append(
             types.Tool(
                 name="load_full_result",
-                description="Load a previewed result in full. Ask the user before calling.",
+                description=(
+                    "Read more of a previewed result. Pass grep (regex), offset/limit or tail for just those rows. "
+                    "Pass only result_id for all of it, after asking the user."
+                ),
                 input_schema=obj(
                     ["result_id"],
                     result_id=string,
+                    grep=string,
+                    offset=integer,
+                    limit=integer,
+                    tail=integer,
                     user_confirmed={"type": "boolean", "description": "true only after the user said yes"},
                 ),
                 annotations=read_only,
                 # Client hint (not shown to the model): let Claude Code take a large confirmed result inline.
                 _meta={"anthropic/maxResultSizeChars": 500_000},
-            ),
-        ]
+            )
+        )
+        return tools
 
     # -- handlers
 
@@ -265,8 +308,8 @@ class Proxy:
             return self.search(args)
         if params.name == "describe_tool":
             return self.describe(args)
-        if params.name == "call_tool":
-            return await self.call(args)
+        if params.name in ("call_tool", "call_readonly_tool"):
+            return await self.call(args, read_only=params.name == "call_readonly_tool")
         if params.name == "load_full_result":
             return await self.load(ctx, params, args)
         return _text(f"Unknown tool {params.name!r}.", error=True)
@@ -293,12 +336,17 @@ class Proxy:
         if name is None:
             return _text("Unknown tool. Use search_tools to get the exact name.", error=True)
         tool = self.catalog[name].tool
-        return _text(compact({"name": name, "description": tool.description, "input_schema": tool.input_schema}))
+        about = {"name": name, "description": tool.description, "input_schema": tool.input_schema}
+        if tool.annotations:  # as the server sent them: readOnlyHint, destructiveHint, ...
+            about["annotations"] = tool.annotations.model_dump(by_alias=True, exclude_none=True)
+        return _text(compact(about))
 
-    async def call(self, args: dict[str, Any]) -> types.CallToolResult:
+    async def call(self, args: dict[str, Any], *, read_only: bool = False) -> types.CallToolResult:
         name = self.resolve(str(args.get("name", "")))
         if name is None:
             return _text("Unknown tool. Use search_tools to get the exact name.", error=True)
+        if read_only and not self.is_read_only(name):
+            return _text(f"{name} is not marked read-only. Run it with call_tool.", error=True)
         entry = self.catalog[name]
         try:
             result = await entry.client.call_tool(entry.tool.name, args.get("arguments") or {})
@@ -320,64 +368,95 @@ class Proxy:
                 is_error=result.is_error,
             )
 
-        text = shaped.text
+        # Notes go in a block of their own, so that the first block is the data and nothing else.
+        remarks = [shaped.note] if shaped.note else []
         if shaped.is_preview:
             result_id = f"r_{secrets.token_hex(4)}"
-            full = [types.TextContent(type="text", text=shaped.full), *others]
-            self.saved[result_id] = Saved(name, full, bool(result.is_error), estimate_tokens(shaped.full))
+            full = [types.TextContent(type="text", text=t) for t in (shaped.body, shaped.body_note) if t] + others
+            tokens = estimate_tokens(shaped.body)
+            self.saved[result_id] = Saved(name, full, shaped.body, bool(result.is_error), tokens)
             while len(self.saved) > MAX_SAVED_RESULTS:
                 self.saved.popitem(last=False)
-            text += (
-                f"\n[PREVIEW: first {shaped.shown:,} of {shaped.total:,} {shaped.unit}. "
-                f'Full result (~{estimate_tokens(shaped.full):,} tokens) saved as result_id="{result_id}". '
+            remarks.append(
+                f"[PREVIEW: {shaped.extent}. "
+                f'Full result (~{tokens:,} tokens) saved as result_id="{result_id}". '
                 "This is partial data, so don't conclude anything is absent. "
-                "If you need the rest, ask the user first, then call load_full_result.]"
+                "To see more, call load_full_result with grep, offset/limit or tail for just that part; "
+                "ask the user before loading all of it.]"
             )
         # structured_content is dropped on purpose: it would carry the full data past the limit.
-        return types.CallToolResult(
-            content=[types.TextContent(type="text", text=text), *others], is_error=result.is_error
-        )
+        content = [types.TextContent(type="text", text=t) for t in (shaped.text, "\n".join(remarks)) if t]
+        return types.CallToolResult(content=[*content, *others], is_error=result.is_error)
 
     async def load(self, ctx: Any, params: types.CallToolRequestParams, args: dict[str, Any]):
         saved = self.saved.get(str(args.get("result_id", "")))
         if saved is None:
             return _text("Unknown or expired result_id. Run the tool again.", error=True)
 
+        wanted = {k: args[k] for k in ("grep", "offset", "limit", "tail") if args.get(k) not in (None, "")}
+        if not wanted:
+            what = f"the full result of {saved.name} (~{saved.tokens:,} tokens)"
+            refusal = await self.ask(ctx, params, args, what)
+            return refusal or types.CallToolResult(content=saved.content, is_error=saved.is_error)
+
+        try:
+            numbers = {k: max(int(wanted[k]), 0) for k in ("offset", "limit", "tail") if k in wanted}
+        except (TypeError, ValueError):
+            return _text("offset, limit and tail must be whole numbers.", error=True)
+        if numbers.get("limit") == 0:
+            del numbers["limit"]
+        text = part(saved.body, grep=str(wanted.get("grep", "")), **numbers)
+        tokens = estimate_tokens(text)
+        # Parts add up: small looks are free, but paging through everything is not.
+        if saved.used + tokens <= self.threshold:
+            saved.used += tokens
+        else:
+            what = f"this part of the result of {saved.name} (~{tokens:,} tokens)"
+            refusal = await self.ask(ctx, params, args, what)
+            if refusal:
+                return refusal
+        return _text(text, error=saved.is_error)
+
+    async def ask(self, ctx: Any, params: types.CallToolRequestParams, args: dict[str, Any], what: str):
+        """None once the user has agreed to load `what`, otherwise what to answer instead."""
         capabilities = ctx.session.client_capabilities
         elicitation = capabilities.elicitation if capabilities else None
-        if elicitation is not None and (elicitation.form is not None or elicitation.url is None):
-            # The client can ask the person directly, so the model's say-so is not used.
-            message = f"Load the full result of {saved.name} (~{saved.tokens:,} tokens) into the model's context?"
-            schema: dict[str, Any] = {"type": "object", "properties": {}}
-            if is_version_at_least(ctx.protocol_version, MRTR_VERSION):
-                answer = (params.input_responses or {}).get("confirm")
-                if answer is None:
-                    question = types.ElicitRequest(
-                        params=types.ElicitRequestFormParams(message=message, requested_schema=schema)
-                    )
-                    return types.InputRequiredResult(input_requests={"confirm": question})
-            else:
-                answer = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
-            if answer.action != "accept":
-                return _text("The user did not approve loading the full result. Work with the preview.")
-        elif args.get("user_confirmed") is not True:
+        if elicitation is None or (elicitation.form is None and elicitation.url is not None):
+            if args.get("user_confirmed") is True:
+                return None
             return _text(
-                f"Not loaded. Ask the user whether to load the full result (~{saved.tokens:,} tokens). "
+                f"Not loaded. Ask the user whether to load {what}. "
                 "Call again with user_confirmed=true only if they say yes."
             )
-        return types.CallToolResult(content=saved.content, is_error=saved.is_error)
+        # The client can ask the person directly, so the model's say-so is not used.
+        message = f"Load {what} into the model's context?"
+        schema: dict[str, Any] = {"type": "object", "properties": {}}
+        if is_version_at_least(ctx.protocol_version, MRTR_VERSION):
+            answer = (params.input_responses or {}).get("confirm")
+            if answer is None:
+                question = types.ElicitRequest(
+                    params=types.ElicitRequestFormParams(message=message, requested_schema=schema)
+                )
+                return types.InputRequiredResult(input_requests={"confirm": question})
+        else:
+            answer = await ctx.session.elicit_form(message, schema, related_request_id=ctx.request_id)
+        if answer.action != "accept":
+            return _text("The user did not approve loading it. Work with what you already have.")
+        return None
 
     def server(self) -> Server:
         servers = ", ".join(self.servers) or "none"
-        # Clients that defer tool definitions show only this text and the four names at first.
+        # Clients that defer tool definitions show only this text and the tool names at first.
         how = (
             "describe_tool's `name` lists every tool: pick one, check its arguments there, then run it with call_tool."
             if self.listed_names()
             else "Use search_tools, then call_tool (describe_tool if arguments are unclear)."
         )
+        if any(map(self.is_read_only, self.catalog)):
+            how += " Tools whose annotations have readOnlyHint can be run with call_readonly_tool."
         return Server(
             "lean-mcp-proxy",
-            version="0.1.0",
+            version="0.2.0",
             instructions=f"Gives access to the tools of these servers: {servers}. {how}",
             on_list_tools=self.on_list_tools,
             on_call_tool=self.on_call_tool,
@@ -414,7 +493,7 @@ def main() -> None:
     parser.add_argument("--threshold", type=int, default=2000, help="preview results larger than this many tokens")
     parser.add_argument("--ratio", type=float, default=0.1, help="share of rows shown in a preview")
     parser.add_argument(
-        "--names-budget", type=int, default=3000, help="list all tool names up front if they fit in this many tokens"
+        "--names-budget", type=int, default=8000, help="list all tool names up front if they fit in this many tokens"
     )
     parser.add_argument("--timeout", type=float, default=120, help="seconds to wait for an upstream server")
     options = parser.parse_args()
@@ -422,6 +501,8 @@ def main() -> None:
         parser.error("--ratio must be between 0 and 1")
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(message)s")
     log.setLevel(logging.INFO)  # stdout belongs to the protocol
+    if __name__ != "__main__":  # started by the installed command: uvx, pipx or pip
+        leave_own_environment()
     anyio.run(serve, options)
 
 

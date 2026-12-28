@@ -3,3 +3,6 @@ __pycache__/
 benchmark/node_modules/
 benchmark/package-lock.json
 /servers.json
+build/
+dist/
+*.egg-info/

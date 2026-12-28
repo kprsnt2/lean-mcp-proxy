@@ -18,7 +18,7 @@ SYNONYMS = {
     "visit": "navigate", "find": "search", "look": "search", "remember": "memory store", "save": "write store",
     "download": "fetch url", "make": "create", "raise": "create", "new": "create", "remove": "delete",
     "forget": "delete", "picture": "screenshot image", "photo": "screenshot image", "switch": "checkout",
-    "js": "javascript", "db": "database", "rename": "move",
+    "js": "javascript", "db": "database", "rename": "move", "uncommitted": "unstaged staged status",
 }
 
 

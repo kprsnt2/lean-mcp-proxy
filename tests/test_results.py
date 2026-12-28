@@ -1,6 +1,6 @@
 import json
 
-from results import shape
+from results import estimate_tokens, part, shape
 
 
 def test_small_unique_result_is_untouched():
@@ -15,8 +15,8 @@ def test_code_with_non_adjacent_repeats_is_not_rewritten():
 def test_duplicate_json_rows_keep_their_counts():
     rows = [{"status": "failed", "code": 500}] * 40 + [{"status": "ok", "code": 200}]
     shaped = shape([json.dumps({"total": 41, "rows": rows})])
-    body = json.loads(shaped.text.split("\n")[0])
-    assert not shaped.is_preview and body["total"] == 41
+    body = json.loads(shaped.text)  # nothing but the data
+    assert not shaped.is_preview and body["total"] == 41 and "_count" in shaped.note
     assert body["rows"] == [{"status": "failed", "code": 500, "_count": 40}, {"status": "ok", "code": 200}]
 
 
@@ -31,7 +31,7 @@ def test_sql_rows_printed_by_python_servers_are_rows():
     shaped = shape([text])
     assert (shaped.shown, shaped.total, shaped.unit) == (60, 600, "items")
     assert json.loads(shaped.text)[-1] == {"id": 59, "city": "Pune", "note": None}
-    assert shaped.full == text
+    assert shaped.body == text
 
 
 def test_repeated_text_blocks_are_merged():
@@ -43,22 +43,123 @@ def test_large_text_is_limited_but_fully_kept():
     text = "\n".join(f"line {i} " + "x" * 40 for i in range(1000))
     shaped = shape([text])
     assert shaped.is_preview and (shaped.shown, shaped.total, shaped.unit) == (100, 1000, "lines")
-    assert shaped.full == text and text.startswith(shaped.text)
+    lines = shaped.text.split("\n")
+    assert lines[0].startswith("line 0 ") and lines[-1].startswith("line 999 ")
+    assert "[... 900 lines not shown ...]" in lines and shaped.body == text
 
 
 def test_one_giant_row_is_cut_by_characters():
     blob = "x" * 100_000
     shaped = shape([blob])
-    assert shaped.unit == "characters" and len(shaped.text) == 10_000 and shaped.full == blob
+    assert shaped.unit == "characters" and len(shaped.text) < 10_100 and shaped.body == blob
+    assert shaped.text.startswith("x" * 5000) and shaped.text.endswith("x" * 5000)
 
 
 def test_giant_first_item_cannot_defeat_the_limit():
     rows = [{"blob": "x" * 90_000}] + [{"i": i} for i in range(100)]
     shaped = shape([json.dumps(rows)])
-    assert shaped.unit == "characters" and len(shaped.text) < 10_000
+    body = json.loads(shaped.text)  # still JSON: the blob is cut, the small rows stay
+    assert shaped.is_preview and len(shaped.text) < 10_000
+    assert body[0]["blob"].startswith("xxx") and "characters]" in body[0]["blob"] and body[-1] == {"i": 99}
 
 
 def test_small_rows_before_a_giant_one_do_not_leave_the_preview_empty():
     text = json.dumps({"slug": "x", "title": "Braess", "body": "word " * 4000, "tags": ["a"]}, indent=2)
     shaped = shape([text])
     assert shaped.is_preview and "word word" in shaped.text and len(shaped.text) < len(text) / 5
+
+
+def test_nested_json_without_a_list_stays_valid_json():
+    data = {"id": 7, "report": {"status": "ok", "intro": "alpha " * 2000, "details": "beta " * 3000}}
+    shaped = shape([json.dumps(data)])
+    body = json.loads(shaped.text)
+    assert shaped.is_preview and len(shaped.text) < 2 * len(json.dumps(data)) / 10
+    assert body["id"] == 7 and body["report"]["status"] == "ok"
+    assert body["report"]["intro"].startswith("alpha") and body["report"]["details"].startswith("beta")
+
+
+def test_a_big_field_beside_a_list_does_not_hide_the_rows():
+    rows = [{"id": i, "name": f"user{i}"} for i in range(1000)]
+    shaped = shape([json.dumps({"page": 1, "rows": rows, "debug": "y" * 20_000})])
+    body = json.loads(shaped.text)
+    assert body["page"] == 1 and body["rows"][0] == {"id": 0, "name": "user0"} and len(body["rows"]) > 20
+    assert body["rows"][-1].endswith("more items]") and body["debug"].endswith("characters]")
+
+
+def test_many_big_fields_are_named_when_they_do_not_fit():
+    data = {f"section{i}": "word " * 100 for i in range(300)}
+    body = json.loads(shape([json.dumps(data)]).text)
+    assert "section0" in body and body["_omitted"][-1].endswith("more")
+
+
+def stamp(second):
+    return f"2026-01-01T10:{second // 60:02}:{second % 60:02}"
+
+
+def test_lines_differing_only_by_timestamp_are_merged_and_the_original_is_kept():
+    lines = [f"{stamp(0)} start", *[f"{stamp(i)} connection retry" for i in range(600)], f"{stamp(600)} done"]
+    text = "\n".join(lines)
+    shaped = shape([text])
+    assert f"{stamp(0)} connection retry  [repeated 600 times, last: {stamp(599)}]" in shaped.text
+    assert "times in between are not shown" in shaped.note and not shaped.body_note
+    assert shaped.body == text  # nothing is lost from what can be loaded
+
+
+def test_identical_lines_with_timestamps_are_merged_without_a_warning():
+    shaped = shape(["\n".join([f"[{stamp(5)}] retry"] * 100)])
+    assert shaped.text == f"[{stamp(5)}] retry  [repeated 100 times]" and not shaped.note
+
+
+def test_csv_values_after_a_timestamp_are_not_treated_as_repeats():
+    text = "\n".join(f"{stamp(i)},{i}" for i in range(100))
+    assert shape([text]) is None
+
+
+def test_an_error_at_the_end_of_a_log_is_in_the_preview():
+    lines = [f"{stamp(i)} request {i} handled" for i in range(400)] + [f"{stamp(400)} ERROR disk full"]
+    shaped = shape(["\n".join(lines)])
+    assert shaped.is_preview and "ERROR disk full" in shaped.text
+
+
+def test_parts_of_a_log_by_pattern_position_and_end():
+    body = "\n".join(f"request {i} {'ERROR' if i % 100 == 7 else 'ok'}" for i in range(1000))
+    assert part(body, grep="error").split("\n")[:2] == ["[10 of 10 matching rows]", "7: request 7 ERROR"]
+    assert part(body, offset=500, limit=2) == "[2 of 1,000 rows; next offset=502]\n500: request 500 ok\n501: request 501 ok"
+    assert part(body, tail=1) == "[1 of 1,000 rows]\n999: request 999 ok"
+    assert part(body, grep="ok", limit=3).startswith("[3 of 990 matching rows; next offset=3]")
+    assert part(body, grep="(no such") == "[0 of 0 matching rows]"  # not a valid regex: taken as text
+
+
+def test_parts_of_json_rows_reach_the_fields_around_them():
+    body = json.dumps({"cursor": "abc123", "rows": [{"id": i} for i in range(100)]})
+    assert part(body, offset=42, limit=1).endswith('42: {"id":42}')
+    assert "cursor: abc123" in part(body, grep="cursor")
+
+
+def test_parts_of_other_json_are_path_value_lines():
+    body = json.dumps({"post": {"title": "Braess", "body": "first\nthe paradox\nlast"}})
+    assert part(body, grep="paradox").endswith("2: post.body: the paradox")
+
+
+def test_one_huge_line_is_searched_in_pieces():
+    body = "a" * 50_000 + "needle" + "b" * 50_000
+    found = part(body, grep="needle")
+    assert "needle" in found and len(found) < 1_100
+
+
+def test_a_huge_python_literal_is_not_evaluated():
+    text = str([{"id": i, "city": "Pune"} for i in range(40_000)])  # over 1 MB
+    shaped = shape([text])
+    assert shaped.unit == "characters" and shaped.body == text
+    assert '{\'id\': 39999' in part(text, grep="39999")
+
+
+def test_digits_and_punctuation_count_for_more_than_words():
+    assert estimate_tokens("2026-12-27 10:00:00," * 100) > 2 * estimate_tokens("connection refused. " * 100)
+
+
+def test_odd_python_rows_do_not_crash_or_slip_past_the_limit():
+    big = "word " * 3000
+    for rows in ([{1: big}, {2: big}], [{None: big}, {True: big}], [{"a": (big, 1)}, {"a": (2,)}]):
+        shaped = shape([str(rows)])
+        assert shaped.is_preview and len(shaped.text) < len(str(rows)) / 4
