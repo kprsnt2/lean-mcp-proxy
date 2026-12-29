@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lean-mcp-proxy"
-version = "0.2.0"
+version = "0.3.0"
 description = "Put many MCP servers behind a few small tools, and keep large results out of the model's context."
 readme = "README.md"
 license = "MIT"
@@ -15,4 +15,4 @@ dependencies = ["mcp>=2.3,<3", "httpx2"]
 lean-mcp-proxy = "lean_mcp_proxy:main"
 
 [tool.setuptools]
-py-modules = ["lean_mcp_proxy", "results", "search"]
+py-modules = ["lean_mcp_proxy", "results", "search", "signin"]

@@ -2,6 +2,7 @@
 """lean-mcp-proxy: put many MCP servers behind a few small tools.
 
     python lean_mcp_proxy.py servers.json
+    python lean_mcp_proxy.py login servers.json NAME    sign in to a server in the browser
 
 search_tools      keyword search over tools
 describe_tool     full input schema of one tool; its `name` lists every tool there is
@@ -37,6 +38,7 @@ from mcp_types.version import is_version_at_least
 
 from results import compact, estimate_tokens, part, shape
 from search import Index
+from signin import PORT, Browser, SignInNeeded, Store, provider
 
 log = logging.getLogger("lean-mcp-proxy")
 
@@ -71,18 +73,57 @@ def _expand(value: str) -> str:
     return re.sub(r"\$\{(\w+)\}", lookup, value)
 
 
-def _reason(exc: BaseException) -> str:
+def _cause(exc: BaseException) -> BaseException:
     while nested := getattr(exc, "exceptions", None):  # unwrap exception groups
         exc = nested[0]
-    return f"{type(exc).__name__}: {exc}"
+    return exc
+
+
+def _reason(exc: BaseException) -> str:
+    cause = _cause(exc)
+    return f"{type(cause).__name__}: {cause}"
+
+
+def _oauth(spec: dict[str, Any]) -> dict[str, Any]:
+    """The server's "oauth" settings, with ${VAR} filled in."""
+    return {k: _expand(v) if isinstance(v, str) else v for k, v in (spec.get("oauth") or {}).items()}
+
+
+def _has_own_key(spec: dict[str, Any]) -> bool:
+    return any(k.lower() == "authorization" for k in spec.get("headers", {}))
+
+
+def _saved_sign_in(url: str, spec: dict[str, Any]) -> httpx2.Auth | None:
+    """Tokens from an earlier `login`, if this server uses them."""
+    if _has_own_key(spec):
+        return None
+    if Store(url).signed_in():
+        return provider(url, _oauth(spec))
+    if "oauth" in spec:
+        raise SignInNeeded("sign-in needed")
+    return None
+
+
+async def _wants_sign_in(url: str) -> bool:
+    """Whether the server turns away a request with no key, which is how an OAuth server answers."""
+    hello = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    try:
+        async with httpx2.AsyncClient(timeout=10) as http:
+            headers = {"Accept": "application/json, text/event-stream"}
+            reply = await http.post(_expand(url), json=hello, headers=headers)
+    except Exception:  # this only decides which hint to give
+        return False
+    return reply.status_code == 401
 
 
 @asynccontextmanager
-async def _open(spec: dict[str, Any], timeout: float):
+async def _open(spec: dict[str, Any], timeout: float, auth: httpx2.Auth | None = None):
     if "url" in spec:
         headers = {k: _expand(v) for k, v in spec.get("headers", {}).items()}
-        async with httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=300)) as http:
-            transport = streamable_http_client(_expand(spec["url"]), http_client=http)
+        url = _expand(spec["url"])
+        auth = auth or _saved_sign_in(url, spec)
+        async with httpx2.AsyncClient(headers=headers, auth=auth, timeout=httpx2.Timeout(30, read=300)) as http:
+            transport = streamable_http_client(url, http_client=http)
             async with Client(transport, read_timeout_seconds=timeout) as client:
                 yield client
     else:
@@ -108,8 +149,11 @@ async def _all_tools(client: Client) -> list[types.Tool]:
 
 
 @asynccontextmanager
-async def connect(specs: dict[str, dict[str, Any]], timeout: float):
-    """Start every server in parallel. A server that fails is logged and skipped."""
+async def connect(specs: dict[str, dict[str, Any]], timeout: float, unsigned: list[str] | None = None):
+    """Start every server in parallel. A server that fails is logged and skipped.
+
+    The names of those that failed for want of a sign-in are added to `unsigned`.
+    """
     connected: dict[str, tuple[Client, list[types.Tool]]] = {}
     stop = anyio.Event()
 
@@ -122,6 +166,11 @@ async def connect(specs: dict[str, dict[str, Any]], timeout: float):
         except Exception as exc:
             connected.pop(name, None)
             log.warning("server %r unavailable: %s", name, _reason(exc))
+            if "url" in spec and not _has_own_key(spec):
+                if isinstance(_cause(exc), SignInNeeded) or await _wants_sign_in(spec["url"]):
+                    log.warning("server %r needs a sign-in: lean-mcp-proxy login <config> %s", name, name)
+                    if unsigned is not None:
+                        unsigned.append(name)
         finally:
             ready.set()
 
@@ -185,7 +234,9 @@ class Proxy:
         threshold: int = 2000,
         ratio: float = 0.1,
         names_budget: int = 8000,
+        sign_in_note: str = "",
     ):
+        self.sign_in_note = sign_in_note  # what to tell the user about servers that want a sign-in
         self.names_budget = names_budget
         self.threshold = threshold
         self.ratio = ratio
@@ -239,7 +290,7 @@ class Proxy:
         tools = [
             types.Tool(
                 name="search_tools",
-                description=f"{find} Servers: {connected}.",
+                description=f"{find} Servers: {connected}.{self.sign_in_note}",
                 input_schema=obj([], query=string, server=string, limit=integer),
                 annotations=read_only,
             ),
@@ -338,7 +389,7 @@ class Proxy:
     def describe(self, args: dict[str, Any]) -> types.CallToolResult:
         name = self.resolve(str(args.get("name", "")))
         if name is None:
-            return _text("Unknown tool. Use search_tools to get the exact name.", error=True)
+            return _text("Unknown tool. Use search_tools to get the exact name." + self.sign_in_note, error=True)
         tool = self.catalog[name].tool
         about = {"name": name, "description": tool.description, "input_schema": tool.input_schema}
         if tool.annotations:  # as the server sent them: readOnlyHint, destructiveHint, ...
@@ -348,7 +399,7 @@ class Proxy:
     async def call(self, args: dict[str, Any], *, read_only: bool = False) -> types.CallToolResult:
         name = self.resolve(str(args.get("name", "")))
         if name is None:
-            return _text("Unknown tool. Use search_tools to get the exact name.", error=True)
+            return _text("Unknown tool. Use search_tools to get the exact name." + self.sign_in_note, error=True)
         if read_only and not self.is_read_only(name):
             return _text(f"{name} is not marked read-only. Run it with call_tool.", error=True)
         entry = self.catalog[name]
@@ -471,8 +522,8 @@ class Proxy:
             how += " Tools whose annotations have readOnlyHint can be run with call_readonly_tool."
         return Server(
             "lean-mcp-proxy",
-            version="0.2.0",
-            instructions=f"Gives access to the tools of these servers: {servers}. {how}",
+            version="0.3.0",
+            instructions=f"Gives access to the tools of these servers: {servers}. {how}{self.sign_in_note}",
             on_list_tools=self.on_list_tools,
             on_call_tool=self.on_call_tool,
         )
@@ -490,11 +541,25 @@ def load_config(path: str) -> dict[str, dict[str, Any]]:
     return specs
 
 
+def _sign_in_note(config: str, names: list[str]) -> str:
+    if not names:
+        return ""
+    source = "uvx --from git+https://github.com/kprsnt2/lean-mcp-proxy lean-mcp-proxy"
+    command = f'{source} login "{os.path.abspath(config)}"'
+    return f" Not signed in: {', '.join(sorted(names))}. Ask the user to run `{command} NAME` in a terminal, then restart."
+
+
 async def serve(options: argparse.Namespace) -> None:
     specs = load_config(options.config)
-    async with connect(specs, options.timeout) as servers:
+    unsigned: list[str] = []
+    async with connect(specs, options.timeout, unsigned) as servers:
         proxy = Proxy(
-            servers, specs, threshold=options.threshold, ratio=options.ratio, names_budget=options.names_budget
+            servers,
+            specs,
+            threshold=options.threshold,
+            ratio=options.ratio,
+            names_budget=options.names_budget,
+            sign_in_note=_sign_in_note(options.config, unsigned),
         )
         log.info("%d tools from %d of %d servers", len(proxy.catalog), len(servers), len(specs))
         server = proxy.server()
@@ -502,7 +567,47 @@ async def serve(options: argparse.Namespace) -> None:
             await server.run(read, write, server.create_initialization_options())
 
 
+async def sign_in(name: str, spec: dict[str, Any]) -> str:
+    """Sign in to one server in the browser and save the tokens. Returns what happened, in words."""
+    url = _expand(spec["url"])
+    options = _oauth(spec)
+    port = int(options.get("port") or PORT)
+    try:
+        browser = Browser(port)
+    except OSError as exc:
+        raise SystemExit(f"Port {port} is busy ({exc}). Set another in this server's \"oauth\": {{\"port\": ...}}")
+    try:
+        auth = provider(url, options, browser)
+        auth.store.forget()  # a login starts fresh, so that it can change accounts
+        async with _open(spec, 600, auth=auth) as client:
+            tools = await _all_tools(client)
+    finally:
+        browser.close()
+    if not auth.store.signed_in():
+        return f"{name} did not ask for a sign-in. It has {len(tools)} tools."
+    return f"Signed in. {name} has {len(tools)} tools. Restart your app."
+
+
+def login(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="lean-mcp-proxy login", description="Sign in to one server in the browser")
+    parser.add_argument("config", help="JSON file with mcpServers")
+    parser.add_argument("server", help="the name of a server with a url in that file")
+    options = parser.parse_args(argv)
+    spec = load_config(options.config).get(options.server)
+    if spec is None or "url" not in spec:
+        raise SystemExit(f"{options.server}: not a server with a url in {options.config}")
+    if _has_own_key(spec):
+        raise SystemExit(f"{options.server}: it has an Authorization header, so it needs no sign-in")
+    try:
+        print(anyio.run(sign_in, options.server, spec))
+    except Exception as exc:
+        raise SystemExit(f"Sign-in failed. {_reason(exc)}") from None
+
+
 def main() -> None:
+    logging.getLogger("mcp.client.auth").setLevel(logging.CRITICAL)  # failures are reported here instead
+    if sys.argv[1:2] == ["login"]:
+        return login(sys.argv[2:])
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("config", help="JSON file with mcpServers")
     parser.add_argument("--threshold", type=int, default=2000, help="preview results larger than this many tokens")

@@ -69,11 +69,39 @@ If it doesn't start:
 |---|---|
 | Local servers (`command`) | Yes |
 | Remote servers that take a token in a header (`url`, `headers`) | Yes |
-| Remote servers that sign you in through the browser (OAuth) | No |
+| Remote servers that sign you in through the browser (OAuth) | Yes, after a one-time `login` (below) |
 | Older SSE servers | No |
 | Connectors added inside claude.ai or ChatGPT | No, they aren't in a file the proxy can read |
 | claude.ai (web, mobile) | No. It only reaches servers on the internet, and the proxy runs locally |
 | ChatGPT on the web | Only through OpenAI's [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels), which needs a Platform account and API key. Not tested |
+
+### Servers that need a password or a sign-in
+
+**API key, token or password:** put it in a header. `${NAME}` is filled from the environment, so the secret stays out of the file.
+
+```json
+"reports": {"url": "https://reports.example.com/mcp", "headers": {"Authorization": "Bearer ${REPORTS_TOKEN}"}}
+```
+
+For a user name and password (HTTP Basic), use `"Basic ${REPORTS_BASIC}"`, where the variable holds `user:password` in base64. A local server reads its own from `env`.
+
+**Sign-in in the browser (OAuth):** add the server with its `url`, then sign in once from a terminal.
+
+```bash
+uvx --from git+https://github.com/kprsnt2/lean-mcp-proxy lean-mcp-proxy login /path/to/servers.json office
+```
+
+Your browser opens. Sign in as usual, then restart your app. The tokens are saved in `~/.lean-mcp-proxy/` (on macOS and Linux only you can read the files) and renewed from there. The model never sees them. Run `login` again to change accounts, and delete that folder to sign out.
+
+**If the sign-in service won't register new apps** (common with office accounts, for example Microsoft Entra ID), ask your IT team for a client ID that allows `http://localhost:33418/callback` as its redirect address:
+
+```json
+"office": {"url": "https://mcp.example.com/mcp", "oauth": {"client_id": "...", "scope": "..."}}
+```
+
+`client_secret` (use `${VAR}`) and `port` can be set there too.
+
+This is tested against a stand-in sign-in service, not a real company's. For an office account, check that your company allows a tool like this to hold the sign-in. Client certificates and cookie logins are not supported.
 
 ### Should it be hosted?
 
