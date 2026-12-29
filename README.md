@@ -49,6 +49,8 @@ ChatGPT desktop app and Codex, which share one config (the app also has Settings
 codex mcp add lean -- uvx --from git+https://github.com/kprsnt2/lean-mcp-proxy lean-mcp-proxy /path/to/servers.json
 ```
 
+Codex, which runs MCP for the Codex CLI and shares settings with the ChatGPT desktop app, already loads tools on demand, so expect little saving there. See [Test the token savings in ChatGPT](docs/chatgpt-test.md).
+
 Cursor, VS Code and other apps that run local MCP servers take the same command and arguments.
 
 **3. Restart the app** (quit it fully), then ask for something one of your servers can do. The first start is slower while packages download.
@@ -70,11 +72,12 @@ If it doesn't start:
 | Remote servers that sign you in through the browser (OAuth) | No |
 | Older SSE servers | No |
 | Connectors added inside claude.ai or ChatGPT | No, they aren't in a file the proxy can read |
-| claude.ai (web, mobile) and ChatGPT on the web | No. They only reach servers on the internet, and the proxy runs locally |
+| claude.ai (web, mobile) | No. It only reaches servers on the internet, and the proxy runs locally |
+| ChatGPT on the web | Only through OpenAI's [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels), which needs a Platform account and API key. Not tested |
 
 ### Should it be hosted?
 
-Not for Claude Desktop, Claude Code, the ChatGPT desktop app or Codex: run it locally. Only the web and mobile apps would need a hosted server, and the proxy can't be one yet, because it has no HTTP mode and no sign-in. A hosted copy would hold your servers' tokens, so anyone who reached it could use your accounts. If that is added later, it should be one private copy per person.
+Not for Claude Desktop, Claude Code, the ChatGPT desktop app or Codex: run it locally. claude.ai would need a hosted server, and the proxy can't be one yet, because it has no HTTP mode and no sign-in. A hosted copy would hold your servers' tokens, so anyone who reached it could use your accounts. If that is added later, it should be one private copy per person.
 
 ## Results
 
@@ -191,7 +194,7 @@ Options, after the file name: `--threshold 2000` (tokens before previewing), `--
 - **Upstream transfer is unchanged.** Servers still send the full result to the proxy. The saving is in what the app and model receive.
 - **A preview is partial data.** Use the tool's own filters where it has them.
 - **Token limits are estimates.** The proxy weighs characters by kind, which is rougher for non-Latin scripts.
-- **Some apps already load tools on demand** (Claude Code does by default). There the definition savings matter much less, and shorter results are the main gain.
+- **Some apps already load tools on demand** (Claude Code and Codex do by default). There the definition savings matter much less, and shorter results are the main gain.
 
 Other tool-search proxies exist. This one aims to be small and readable, with result shrinking built in.
 
