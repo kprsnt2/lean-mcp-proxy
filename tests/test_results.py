@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from results import estimate_tokens, part, shape
 
 
@@ -163,3 +165,55 @@ def test_odd_python_rows_do_not_crash_or_slip_past_the_limit():
     for rows in ([{1: big}, {2: big}], [{None: big}, {True: big}], [{"a": (big, 1)}, {"a": (2,)}]):
         shaped = shape([str(rows)])
         assert shaped.is_preview and len(shaped.text) < len(str(rows)) / 4
+
+
+ORDERS = json.dumps({"total": 3, "rows": [
+    {"id": 1, "city": "Pune", "paid": True, "amount": 50, "date": "2026-01-05", "buyer": {"name": "Asha"}},
+    {"id": 2, "city": "Chennai", "paid": False, "amount": 700, "date": "2026-02-01", "buyer": {"name": "Ravi"}},
+    {"id": 3, "city": "Pune", "paid": False, "amount": 120, "date": "2026-03-09", "buyer": {"name": "Kiran"}},
+]})
+
+
+def rows_of(shown):
+    return shown.split("\n")[1:]
+
+
+def test_where_and_fields_work_like_a_query():
+    assert [row.split(":")[0] for row in rows_of(part(ORDERS, where=["city=pune"]))] == ["0", "2"]
+    assert rows_of(part(ORDERS, where=["amount>100", "paid=false"], fields=["id"])) == ["1: 2", "2: 3"]
+    assert rows_of(part(ORDERS, where=["city!=Pune"], fields="buyer.name")) == ["1: Ravi"]
+    both = part(ORDERS, where=["date>=2026-02-01", ".buyer.name~^k"], fields="id, city")
+    assert rows_of(both) == ['2: {"id":3,"city":"Pune"}']
+    assert part(ORDERS, where={"paid": True}).startswith("[1 of 1 matching rows]")
+    assert part(ORDERS, where=["amount>0"], limit=2).startswith("[2 of 3 matching rows; next offset=2]")
+    assert rows_of(part(ORDERS, fields=["total"])) == ["0: 3"]
+
+
+def test_path_goes_into_nested_json():
+    body = json.dumps({"report": {"sections": [{"title": "a", "words": 10}, {"title": "b", "words": 900}]}})
+    assert rows_of(part(body, path="report.sections", where=["words>100"], fields=["title"])) == ["1: b"]
+    assert rows_of(part(body, path="report.sections[0].title")) == ["0: a"]
+
+
+def test_filters_work_on_one_json_value_per_block_or_line():
+    events = [{"level": level, "n": n} for n, level in enumerate(["info", "error", "info"])]
+    blocks = "\n".join(json.dumps(event, indent=2) for event in events)
+    assert rows_of(part(blocks, where=["level=error"], fields=["n"])) == ["1: 1"]
+    lines = "\n".join(map(json.dumps, events))
+    assert rows_of(part(lines, where=["n=2"], fields=["level"])) == ["2: info"]
+
+
+def test_a_wrong_name_is_an_error_not_an_empty_answer():
+    with pytest.raises(ValueError, match="Fields: id, city"):
+        part(ORDERS, where=["cty=Pune"])
+    with pytest.raises(ValueError, match="not JSON"):
+        part("plain log\n2026-01-01 another line", where=["a=1"])
+    with pytest.raises(ValueError, match="not a condition"):
+        part(ORDERS, where=["city"])
+    with pytest.raises(ValueError, match="No 'rows.9'"):
+        part(ORDERS, path="rows.9")
+
+
+def test_very_deeply_nested_json_can_still_be_read():
+    body = '{"a":' * 2000 + '"' + "x" * 20_000 + '"' + "}" * 2000
+    assert shape([body]).is_preview and part(body).startswith("[") and "xxx" in part(body, path="a", grep="xxx")

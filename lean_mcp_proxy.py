@@ -7,8 +7,8 @@ search_tools      keyword search over tools
 describe_tool     full input schema of one tool; its `name` lists every tool there is
 call_tool         run it; repeated rows merged (DISTINCT), big results previewed (LIMIT)
 call_readonly_tool  the same, only for tools their server marks read-only (when there are any)
-load_full_result  parts of a previewed result (grep, offset/limit, tail), or all of it
-                  after the user says yes
+load_full_result  parts of a previewed result (where, fields, path, grep, offset/limit,
+                  tail), or all of it after the user says yes
 """
 
 from __future__ import annotations
@@ -272,13 +272,17 @@ class Proxy:
             types.Tool(
                 name="load_full_result",
                 description=(
-                    "Read more of a previewed result. Pass grep (regex), offset/limit or tail for just those rows. "
+                    "Read more of a previewed result. JSON: filter rows with where, keep some fields, "
+                    "or start from a nested path. Text: grep (regex). Page with offset/limit or tail. "
                     "Pass only result_id for all of it, after asking the user."
                 ),
                 input_schema=obj(
                     ["result_id"],
                     result_id=string,
                     grep=string,
+                    path=string,
+                    where={"type": "array", "items": string, "description": "e.g. status=failed, total>100, name~^a"},
+                    fields={"type": "array", "items": string},
                     offset=integer,
                     limit=integer,
                     tail=integer,
@@ -381,7 +385,7 @@ class Proxy:
                 f"[PREVIEW: {shaped.extent}. "
                 f'Full result (~{tokens:,} tokens) saved as result_id="{result_id}". '
                 "This is partial data, so don't conclude anything is absent. "
-                "To see more, call load_full_result with grep, offset/limit or tail for just that part; "
+                "To see more, call load_full_result with grep, where/fields, offset/limit or tail for just that part; "
                 "ask the user before loading all of it.]"
             )
         # structured_content is dropped on purpose: it would carry the full data past the limit.
@@ -393,7 +397,8 @@ class Proxy:
         if saved is None:
             return _text("Unknown or expired result_id. Run the tool again.", error=True)
 
-        wanted = {k: args[k] for k in ("grep", "offset", "limit", "tail") if args.get(k) not in (None, "")}
+        choices = ("grep", "path", "where", "fields", "offset", "limit", "tail")
+        wanted = {k: args[k] for k in choices if args.get(k) not in (None, "", [], {})}
         if not wanted:
             what = f"the full result of {saved.name} (~{saved.tokens:,} tokens)"
             refusal = await self.ask(ctx, params, args, what)
@@ -405,7 +410,17 @@ class Proxy:
             return _text("offset, limit and tail must be whole numbers.", error=True)
         if numbers.get("limit") == 0:
             del numbers["limit"]
-        text = part(saved.body, grep=str(wanted.get("grep", "")), **numbers)
+        try:
+            text = part(
+                saved.body,
+                grep=str(wanted.get("grep", "")),
+                path=str(wanted.get("path", "")),
+                where=wanted.get("where", ()),
+                fields=wanted.get("fields", ()),
+                **numbers,
+            )
+        except (ValueError, TypeError) as exc:  # a condition or name the model should correct
+            return _text(str(exc), error=True)
         tokens = estimate_tokens(text)
         # Parts add up: small looks are free, but paging through everything is not.
         if saved.used + tokens <= self.threshold:

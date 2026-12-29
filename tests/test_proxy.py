@@ -262,3 +262,18 @@ def test_a_server_that_says_python_does_not_get_the_proxys_own(monkeypatch):
     monkeypatch.setenv("PATH", os.pathsep.join([os.path.join(own, "bin"), other]))
     leave_own_environment()
     assert os.environ["PATH"] == other
+
+
+@pytest.mark.anyio
+async def test_saved_rows_can_be_filtered_like_a_query(config):
+    async with proxy(config) as client:
+        preview = await run(client, "fake.big_rows")
+        result_id = PREVIEW_ID.search(everything(preview)).group(1)
+
+        async def load(**args):
+            return await client.call_tool("load_full_result", {"result_id": result_id, **args})
+
+        found = await load(where=["id>=998"], fields=["name"])
+        wrong = await load(where=["nmae=user1"])
+    assert text(found) == "[2 of 2 matching rows]\n998: user998\n999: user999"
+    assert wrong.is_error and "Fields: id, name, city" in text(wrong)
