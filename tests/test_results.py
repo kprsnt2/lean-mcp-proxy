@@ -32,7 +32,8 @@ def test_sql_rows_printed_by_python_servers_are_rows():
     text = str([{"id": i, "city": "Pune", "note": None} for i in range(600)])
     shaped = shape([text])
     assert (shaped.shown, shaped.total, shaped.unit) == (60, 600, "items")
-    assert json.loads(shaped.text)[-1] == {"id": 59, "city": "Pune", "note": None}
+    table = json.loads(shaped.text)
+    assert table["columns"] == ["id", "city", "note"] and table["rows"][-1] == [59, "Pune", None]
     assert shaped.body == text
 
 
@@ -217,3 +218,94 @@ def test_a_wrong_name_is_an_error_not_an_empty_answer():
 def test_very_deeply_nested_json_can_still_be_read():
     body = '{"a":' * 2000 + '"' + "x" * 20_000 + '"' + "}" * 2000
     assert shape([body]).is_preview and part(body).startswith("[") and "xxx" in part(body, path="a", grep="xxx")
+
+
+# ----- records as tables, totals, and the summary beside a preview
+
+SALES = [
+    {"id": i, "city": ["Pune", "Delhi", "Goa"][i % 3], "status": "failed" if i % 7 == 0 else "ok", "total": 10 + i % 50}
+    for i in range(600)
+]
+
+
+def records_of(table):
+    return [dict(zip(table["columns"], row)) for row in table["rows"]]
+
+
+def test_a_table_loses_nothing_and_says_each_key_once():
+    rows = SALES[:40]
+    text = json.dumps({"page": 1, "data": rows})
+    shaped = shape([text])
+    body = json.loads(shaped.text)
+    assert not shaped.is_preview and "columns and rows" in shaped.note
+    assert body["page"] == 1 and records_of(body["data"]) == rows
+    assert shaped.body == text and len(shaped.text) < 0.6 * len(text)
+
+
+def test_compaction_can_spare_a_preview():
+    rows = SALES[:120]
+    text = json.dumps(rows, indent=2)
+    shaped = shape([text], threshold=estimate_tokens(text) // 2)
+    assert not shaped.is_preview and records_of(json.loads(shaped.text)) == rows
+
+
+def test_exact_text_and_other_json_are_left_alone():
+    assert shape([json.dumps(SALES[:40])], dedupe=False) is None
+    package = json.dumps({"name": "x", "scripts": {"a": "b"}, "files": ["y"] * 3}, indent=2)
+    assert shape([package]) is None  # no records: not rewritten, so that an edit can still match it
+    mixed = [{"a": 1, "note": "n" * 40}, {"b": 2, "note": "n" * 40}] * 3
+    assert "columns" not in shape([json.dumps(mixed)]).text  # different keys: a table would lose that
+
+
+def test_one_text_block_per_record_makes_a_table_too():
+    blocks = [json.dumps(row) for row in SALES[:30]]
+    assert records_of(json.loads(shape(blocks).text)) == SALES[:30]
+
+
+def test_a_preview_comes_with_totals_over_every_row():
+    shaped = shape([json.dumps(SALES)])
+    assert shaped.is_preview and len(json.loads(shaped.text)["rows"]) == 60
+    totals = sum(row["total"] for row in SALES)
+    assert f"sum {totals}," in shaped.summary and "Over all 600 rows" in shaped.summary
+    assert "status ok=514, failed=86" in shaped.summary and "city Pune=200" in shaped.summary
+    assert " id " not in shaped.summary  # identifiers are not added up
+
+
+def test_group_by_and_stats_match_the_data():
+    body = json.dumps({"data": SALES})
+    header, out = part(
+        body, where=["status=ok"], group_by=["city"], stats=["count", "sum:total", "avg(total)", "distinct:id"],
+        sort="-sum:total",
+    ).split("\n")
+    assert header == "[3 of 3 groups, from 514 rows]"
+    got = records_of(json.loads(out))
+    want = {}
+    for row in SALES:
+        if row["status"] == "ok":
+            want.setdefault(row["city"], []).append(row["total"])
+    assert [g["city"] for g in got] == sorted(want, key=lambda c: -sum(want[c]))
+    for group in got:
+        values = want[group["city"]]
+        assert group["count"] == len(values) == group["distinct:id"] and group["sum:total"] == sum(values)
+        assert abs(group["avg:total"] - sum(values) / len(values)) < 1e-4
+
+
+def test_totals_without_groups_top_rows_and_mistakes():
+    body = json.dumps(SALES)
+    assert part(body, stats="max:total") == '[from 600 rows]\n{"columns":["max:total"],"rows":[[59]]}'
+    top = part(body, sort="-total", fields=["id", "total"], limit=2).split("\n")
+    assert top[0] == "[2 of 600 rows; next offset=2]" and top[1] == '49: {"id":49,"total":59}'
+    text = json.dumps([{"k": "a", "v": "5"}, {"k": "a", "v": "n/a"}, {"k": "b", "v": None}])
+    header, out = part(text, group_by="k", stats=["sum:v"]).split("\n")
+    assert "left out of v" in header and json.loads(out)["rows"] == [["a", 5.0], ["b", None]]
+    for wrong in ({"group_by": ["colour"]}, {"stats": ["median:total"]}, {"group_by": ["city"], "sort": "x"}):
+        with pytest.raises(ValueError):
+            part(body, **wrong)
+
+
+def test_totals_count_every_row_even_when_repeats_were_merged():
+    rows = [{"sku": f"p{i % 3}", "qty": 2, "name": "widget " * 8} for i in range(600)]
+    shaped = shape([json.dumps(rows)])
+    assert "_count" in shaped.text  # shown merged
+    out = part(shaped.source, stats=["count", "sum:qty"]).split("\n")[1]
+    assert json.loads(out)["rows"] == [[600, 1200]]

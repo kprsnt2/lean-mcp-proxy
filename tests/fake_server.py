@@ -55,6 +55,12 @@ def app_log() -> str:
     return "\n".join(lines)
 
 
+@mcp.tool()
+def settings() -> dict[str, int]:
+    """Many short settings, sent as indented JSON and as structured content."""
+    return {f"k{i}": i for i in range(100)}
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:  # port: serve over HTTP instead of stdio
         mcp.run(transport="streamable-http", port=int(sys.argv[1]))

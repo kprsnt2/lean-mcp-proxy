@@ -57,7 +57,7 @@ async def test_the_tools_and_a_broken_server_is_skipped(config):
     assert [t.name for t in tools] == [
         "search_tools", "describe_tool", "call_tool", "call_readonly_tool", "load_full_result",
     ]
-    assert "fake (6)" in tools[0].description and "broken" not in tools[0].description
+    assert "fake (7)" in tools[0].description and "broken" not in tools[0].description
     assert tools[3].annotations.read_only_hint and not tools[2].annotations
     assert tools[4].meta == {"anthropic/maxResultSizeChars": 500_000}
 
@@ -102,7 +102,8 @@ async def test_big_result_is_limited_to_a_tenth(config):
     async with proxy(config) as client:
         preview = await run(client, "fake.big_rows")
     body = json.loads(text(preview))  # the first block is valid JSON on its own
-    assert body["total"] == 1000 and len(body["rows"]) == 100
+    table = body["rows"]  # the records, with each key written once
+    assert body["total"] == 1000 and table["columns"] == ["id", "name", "city"] and len(table["rows"]) == 100
     assert "first 100 of 1,000 items" in everything(preview) and "grep" in everything(preview)
     assert preview.structured_content is None  # otherwise the full data would leak past the limit
 
@@ -181,7 +182,7 @@ async def test_http_server_and_token_from_the_environment(tmp_path, monkeypatch)
         async with Client(params, read_timeout_seconds=30) as client:
             tools = (await client.list_tools()).tools
             hello = await run(client, "web.greet")
-        assert "web (7)" in tools[0].description and "unset" not in tools[0].description
+        assert "web (8)" in tools[0].description and "unset" not in tools[0].description
         assert text(hello) == "hello world"
     finally:
         server.terminate()
@@ -277,3 +278,24 @@ async def test_saved_rows_can_be_filtered_like_a_query(config):
         wrong = await load(where=["nmae=user1"])
     assert text(found) == "[2 of 2 matching rows]\n998: user998\n999: user999"
     assert wrong.is_error and "Fields: id, name, city" in text(wrong)
+
+
+@pytest.mark.anyio
+async def test_saved_rows_can_be_grouped_and_totalled(config):
+    async with proxy(config) as client:
+        result = await client.call_tool("call_tool", {"name": "fake.big_rows", "arguments": {"count": 1000}})
+        footer = everything(result)
+        assert "Over all 1,000 rows" in footer and "group_by/stats" in footer
+        result_id = PREVIEW_ID.search(footer)[1]
+        args = {"result_id": result_id, "group_by": ["city"], "stats": ["count", "max:id"]}
+        totals = text(await client.call_tool("load_full_result", args))
+        assert '"columns":["city","count","max:id"]' in totals and "1000" in totals
+
+
+@pytest.mark.anyio
+async def test_indentation_is_dropped_only_when_the_server_gives_the_data_too(config):
+    async with proxy(config) as client:
+        result = await client.call_tool("call_tool", {"name": "fake.settings"})
+        assert text(result).startswith('{"k0":0,"k1":1,') and result.structured_content is None
+        exact = await client.call_tool("call_tool", {"name": "fake.settings", "distinct": False})
+        assert text(exact).startswith('{\n  "k0": 0,') and exact.structured_content["k99"] == 99

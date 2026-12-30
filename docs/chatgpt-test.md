@@ -8,12 +8,12 @@ Codex CLI 0.180.0, 11 MCP servers (162 tools), one question that reads a 172 KB 
 
 | Input tokens for the question | Servers added directly | Through the proxy |
 |---|---|---|
-| Default model (`gpt-6.3-astra`, which calls tools from code) | 56,908 | 61,586 (8% more) |
-| `gpt-5.5` | 53,932 | 43,778 (19% less) |
+| Default model (`gpt-6.3-astra`, which calls tools from code) | 56,908 | 60,303 (6% more) |
+| `gpt-5.5` | 53,932 | 42,800 (21% less) |
 | Default model with `tool_output_token_limit = 2000`, no proxy | 42,008 | not needed |
 
 - The first request was the same size with no servers, 162 tools, or the proxy (within 70 tokens).
-- With the default model the proxy takes one extra step, but leaves a smaller conversation (20k tokens against 32k), so it gets ahead from the next message. The one-line limit beats it on both counts.
+- With the default model the proxy takes one extra step, but leaves a smaller conversation (19k tokens against 32k), so it gets ahead from the next message. The one-line limit beats it on both counts.
 - The big savings in the [README](../README.md#results) are for apps and agents that send every tool definition and every full result to the model.
 
 ## Save tokens without the proxy

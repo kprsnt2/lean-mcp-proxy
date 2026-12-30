@@ -1,11 +1,12 @@
-"""Shrink a tool result before the model reads it: DISTINCT first, then LIMIT.
+"""Shrink a tool result before the model reads it: DISTINCT first, then a table, then LIMIT.
 
 A result is treated as a list of rows:
   - several text blocks          -> one row per block
   - JSON with a list in it       -> one row per list item
   - plain text                   -> one row per line
 Other JSON stays valid JSON, with the long strings and lists inside it cut short.
-`part` reads slices of a saved result, filtered if it is JSON.
+JSON records are written as columns and rows, so that each key is said once: nothing is lost.
+`part` reads slices of a saved result. JSON can be filtered, sorted, grouped and totalled.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ TIMESTAMP = re.compile(r"\[?\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+
 
 
 CONDITION = re.compile(r"\s*(.+?)\s*(!=|>=|<=|==|=|>|<|~)\s*(.*?)\s*", re.DOTALL)  # name, operator, value
+STATISTIC = re.compile(r"\s*(count|sum|avg|min|max|distinct)\b\s*[:( ]?\s*([^()]*?)\s*\)?\s*", re.IGNORECASE)
+TABLE_NOTE = "[JSON records shown as columns and rows; same values. distinct=false gives the exact text]"
 _MISSING = object()
 
 
@@ -65,6 +68,8 @@ class Shaped:
     total: int = 0
     unit: str = ""
     extent: str = ""  # what a preview holds, in words
+    source: str = ""  # what `part` reads: like `body`, but JSON keeps every row, so that totals are right
+    summary: str = ""  # a line about all the records, beside a preview of some of them
 
 
 def _largest_list(value: Any, path: tuple[str, ...] = ()) -> tuple[tuple[str, ...], int] | None:
@@ -185,6 +190,93 @@ def distinct(table: Table) -> tuple[list[Any], bool]:
     return out, False
 
 
+def _columns(rows: Any, counted: bool) -> list[str] | None:
+    """The keys of rows that are records, if a table of them would lose nothing."""
+    if len(rows) < 3 or not all(isinstance(row, dict) and row for row in rows):
+        return None
+    extra = {"_count"} if counted else set()  # DISTINCT's own count is left out of rows seen once
+    keys = [key for key in rows[0] if key not in extra]
+    if not keys or any(row.keys() - extra != set(keys) for row in rows):
+        return None
+    if counted and any("_count" in row for row in rows):
+        keys.append("_count")
+    return keys
+
+
+def tabulate(value: Any, *, counted: bool = False, depth: int = 0) -> Any:
+    """Lists of records become {"columns": [...], "rows": [[...]]}, at any depth."""
+    if depth > 30:
+        return value
+    if isinstance(value, (list, tuple)):
+        if keys := _columns(value, counted):
+            return {"columns": keys, "rows": [[tabulate(row.get(k, 1), depth=depth + 1) for k in keys] for row in value]}
+        return [tabulate(item, counted=counted, depth=depth + 1) for item in value]
+    if isinstance(value, dict):
+        return {key: tabulate(item, counted=counted, depth=depth + 1) for key, item in value.items()}
+    return value
+
+
+def _as_table(text: str, counted: bool = False) -> str | None:
+    """`text` with its records written as a table, if it is JSON and that saves a fifth or more."""
+    if not text.lstrip().startswith(("[", "{")):
+        return None
+    try:
+        data = _json_values(text)
+        table = tabulate(data, counted=counted)
+        if table == data:  # no records: leave the text as the server wrote it
+            return None
+        out = compact(table)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return out if len(text) - len(out) >= max(200, len(text) // 5) else None
+
+
+def _records(text: str) -> list[Any]:
+    """The main list of a JSON result, or []."""
+    try:
+        data = _json_values(text)
+    except ValueError:
+        return []
+    if isinstance(data, dict) and (hit := _largest_list(data)):
+        for key in hit[0]:
+            data = data[key]
+    return data if isinstance(data, list) else []
+
+
+def _tidy(number: float) -> float | int:
+    if isinstance(number, float) and math.isfinite(number):
+        return int(number) if number.is_integer() else round(number, 4)
+    return number
+
+
+def summarize(rows: list[Any], room: int = 500) -> str:
+    """Totals and counts over all the records, so that a preview isn't taken for the whole."""
+    if len(rows) < 3 or not all(isinstance(row, dict) for row in rows):
+        return ""
+    notes = []
+    for name in dict.fromkeys(key for row in rows[:200] for key in row):
+        if name.lower() == "id" or name.lower().endswith("_id") or name.endswith(("Id", "ID")):
+            continue  # adding up identifiers means nothing
+        values = [row[name] for row in rows if row.get(name) is not None]
+        if not values:
+            continue
+        if all(type(value) in (int, float) for value in values):
+            total = sum(values)
+            low, high, mean = _tidy(min(values)), _tidy(max(values)), _tidy(total / len(values))
+            note = f"{name} min {low}, max {high}, sum {_tidy(total)}, avg {mean}"
+        elif all(isinstance(value, (str, bool)) for value in values):
+            counts = Counter(values)  # worth listing only when a few values repeat
+            if len(counts) > 8 or 2 * len(counts) > len(values) or any(len(str(v)) > 30 for v in counts):
+                continue
+            note = f"{name} " + ", ".join(f"{value}={count}" for value, count in counts.most_common())
+        else:
+            continue
+        if len(note) <= room:
+            room -= len(note)
+            notes.append(note)
+    return f"[Over all {len(rows):,} rows: {'; '.join(notes)}]" if notes else ""
+
+
 def _prune(value: Any, room: int, depth: int = 0) -> Any:
     """A JSON value cut to about `room` characters: still valid JSON, every cut marked with …"""
     if len(compact(value)) <= room:
@@ -263,8 +355,19 @@ def shape(
         note = "[DISTINCT: identical items merged, _count = how many]"
     body_note = "" if lost else note
 
-    if estimate_tokens(view) <= threshold:
-        return Shaped(view, body, note, body_note, False) if merged else None
+    # JSON is read in parts from the original: merged rows would make counts and sums wrong.
+    source = original if merged and _records(original) else body
+    counted = merged and table.unit == "items"
+
+    # Records as a table say each key once. distinct=false asks for the exact text.
+    as_table = _as_table(view, counted) if dedupe else None
+    small = as_table or view
+    if estimate_tokens(small) <= threshold:
+        if not (merged or as_table):
+            return None
+        if as_table:
+            note = "\n".join(filter(None, (note, TABLE_NOTE)))
+        return Shaped(small, body, note, body_note, False, source=source)
 
     # LIMIT: about `ratio` of the result.
     budget = math.ceil(len(view) * ratio)
@@ -293,7 +396,10 @@ def shape(
             head = f"{view[:half]}\n[... {len(view) - 2 * half:,} characters not shown ...]\n{view[-half:]}"
             shown, total, unit = 2 * half, len(view), "characters"
             extent = f"first {half:,} and last {half:,} of {total:,} characters"
-    return Shaped(head, body, note, body_note, True, shown, total, unit, extent)
+    if dedupe:
+        head = _as_table(head, counted) or head
+    summary = summarize(_records(original))
+    return Shaped(head, body, note, body_note, True, shown, total, unit, extent, source, summary)
 
 
 def _flatten(value: Any, path: str = "", depth: int = 0) -> Iterator[str]:
@@ -349,7 +455,7 @@ def _json_values(body: str) -> Any:
     except (ValueError, RecursionError):
         values = []
     if not values:
-        raise ValueError("This result is not JSON, so path, where and fields don't apply. Use grep.")
+        raise ValueError("This result is not JSON, so path, where, fields, sort and totals don't apply. Use grep.")
     return values
 
 
@@ -390,15 +496,18 @@ def _field_names(rows: list[Any]) -> str:
     return ", ".join(list(names)[:30]) or "none"
 
 
-def _select(body: str, path: str, where: list[str], fields: list[str]) -> list[tuple[int, str]]:
-    """The rows left after `path`, `where` and `fields`, each with its position before filtering."""
+def _filtered(body: str, path: str, where: list[str], names: list[str]) -> tuple[Any, list[tuple[int, Any]]]:
+    """The data at `path`, and its rows that meet every condition, each with its position.
+
+    `names` are the other fields about to be used, so that a misspelled one is reported.
+    """
     conditions = []
     for text in where:
         match = CONDITION.fullmatch(text)
         if not match:
             raise ValueError(f"{text!r} is not a condition. Use name=value, or !=, >, >=, <, <=, ~ (regex).")
         conditions.append((match[1], match[2], match[3].strip("\"'")))
-    names = [name for name, _, _ in conditions] + fields
+    names = [name for name, _, _ in conditions] + names
 
     data = _json_values(body)
     if path.strip(". []"):
@@ -406,8 +515,8 @@ def _select(body: str, path: str, where: list[str], fields: list[str]) -> list[t
         if found is _MISSING:
             raise ValueError(f"No {path!r} in this result. Fields: {_field_names([data])}")
         data = found
-    elif isinstance(data, dict) and names and all(_get(data, name) is _MISSING for name in names):
-        if hit := _largest_list(data):  # the names are about the rows inside, as in the preview
+    elif isinstance(data, dict) and all(_get(data, name) is _MISSING for name in names):
+        if names and (hit := _largest_list(data)):  # the names are about the rows inside, as in the preview
             for key in hit[0]:
                 data = data[key]
     if isinstance(data, str):
@@ -424,6 +533,30 @@ def _select(body: str, path: str, where: list[str], fields: list[str]) -> list[t
         for number, row in enumerate(rows)
         if all(_matches(_get(row, name), op, wanted) for name, op, wanted in conditions)
     ]
+    return data, chosen
+
+
+def _ordered(rows: list[Any], value_of: Callable[[Any], Any], descending: bool) -> list[Any]:
+    """Sorted by number where every value is one, else as text. Rows without a value go last."""
+    present = [row for row in rows if value_of(row) is not _MISSING and value_of(row) is not None]
+    absent = [row for row in rows if value_of(row) is _MISSING or value_of(row) is None]
+    numeric = all(_number(value_of(row)) is not None for row in present)
+    key = (lambda row: _number(value_of(row))) if numeric else (lambda row: _plain(value_of(row)))
+    return sorted(present, key=key, reverse=descending) + absent
+
+
+def _sort_name(sort: str) -> tuple[str, bool]:
+    """ "-total" or "total desc" means largest first."""
+    name, _, direction = sort.strip().partition(" ")
+    return name.lstrip("-+"), name.startswith("-") or direction.lower() == "desc"
+
+
+def _select(body: str, path: str, where: list[str], fields: list[str], sort: str) -> list[tuple[int, str]]:
+    """The rows left after `path`, `where`, `sort` and `fields`, each with its position before them."""
+    by, descending = _sort_name(sort)
+    data, chosen = _filtered(body, path, where, fields + ([by] if by else []))
+    if by:
+        chosen = _ordered(chosen, lambda pair: _get(pair[1], by), descending)
     if fields:
         picked = []
         for number, row in chosen:
@@ -433,6 +566,68 @@ def _select(body: str, path: str, where: list[str], fields: list[str]) -> list[t
     if isinstance(data, dict):  # one object rather than rows: show it as "path: value" lines
         chosen = list(enumerate(_flatten(chosen[0][1]))) if chosen else []
     return [(number, _plain(row)) for number, row in chosen]
+
+
+def _exact_number(value: Any) -> float | int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    number = _number(value)
+    return number if number is not None and math.isfinite(number) else None
+
+
+def _statistic(kind: str, name: str, rows: list[Any], gaps: set[str]) -> Any:
+    if not name:
+        return len(rows)
+    values = [value for row in rows if (value := _get(row, name)) is not _MISSING and value is not None]
+    if kind == "count":
+        return len(values)
+    if kind == "distinct":
+        return len({compact(value, sort_keys=True) for value in values})
+    numbers = [number for value in values if (number := _exact_number(value)) is not None]
+    if len(numbers) < len(values):
+        if kind in ("min", "max"):  # dates and names compare as text
+            return (min if kind == "min" else max)(map(_plain, values))
+        gaps.add(name)
+    if not numbers:
+        return None
+    if kind in ("min", "max"):
+        return (min if kind == "min" else max)(numbers)
+    total = sum(numbers) if all(isinstance(n, int) for n in numbers) else math.fsum(numbers)
+    return _tidy(total if kind == "sum" else total / len(numbers))
+
+
+def _totals(
+    body: str, path: str, where: list[str], group_by: list[str], stats: list[str], sort: str
+) -> tuple[list[str], list[list[Any]], int, set[str]]:
+    """SQL's GROUP BY over a saved result: columns, one row per group, rows counted, fields with gaps."""
+    wanted = []
+    for text in stats or ["count"]:
+        match = STATISTIC.fullmatch(text)
+        if not match or (not match[2] and match[1].lower() != "count"):
+            raise ValueError(f"{text!r} is not a statistic. Use count, sum:name, avg:name, min:name, max:name or distinct:name.")
+        wanted.append((match[1].lower(), "" if match[2] == "*" else match[2]))
+
+    chosen = _filtered(body, path, where, group_by + [name for _, name in wanted if name])[1]
+    groups: dict[str, tuple[list[Any], list[Any]]] = {}
+    for _, row in chosen:
+        key = [None if (value := _get(row, name)) is _MISSING else value for name in group_by]
+        groups.setdefault(compact(key, sort_keys=True), (key, []))[1].append(row)
+    if not group_by and not groups:
+        groups[""] = ([], [])  # the statistics of no rows: a count of 0
+
+    columns = [*group_by, *(f"{kind}:{name}" if name else kind for kind, name in wanted)]
+    gaps: set[str] = set()
+    table = [[*key, *(_statistic(kind, name, rows, gaps) for kind, name in wanted)] for key, rows in groups.values()]
+    if sort.strip():
+        by, descending = _sort_name(sort)
+        matches = [c for c in columns if c == by] or [c for c in columns if c.split(":", 1)[-1] == by]
+        if not matches:
+            raise ValueError(f"Can't sort by {by!r}. Columns: {', '.join(columns)}")
+        at = columns.index(matches[-1])
+        table = _ordered(table, lambda row: row[at], descending)
+    return columns, table, len(chosen), gaps
 
 
 def _listed(value: Any) -> list[str]:
@@ -454,14 +649,35 @@ def part(
     path: str = "",
     where: Any = (),
     fields: Any = (),
+    group_by: Any = (),
+    stats: Any = (),
+    sort: str = "",
 ) -> str:
-    """Rows of a saved result. JSON can first be narrowed with `path`, `where` and `fields`.
-    Then come the rows matching `grep`, and of those the last `tail`, or `limit` from `offset`."""
+    """Rows of a saved result. JSON can first be narrowed with `path`, `where` and `fields`,
+    and ordered with `sort`. Then come the rows matching `grep`, and of those the last `tail`,
+    or `limit` from `offset`. With `group_by` or `stats`, it is totals that are returned."""
     where = _listed(where)
-    fields = [name.strip() for item in _listed(fields) for name in item.split(",") if name.strip()]
+
+    def names(value: Any) -> list[str]:
+        return [name.strip() for item in _listed(value) for name in item.split(",") if name.strip()]
+
+    fields, group_by, stats = names(fields), names(group_by), _listed(stats)
+    if group_by or stats:
+        if grep:
+            raise ValueError("grep can't be used with group_by or stats. Filter with where.")
+        columns, table, counted, gaps = _totals(body, path, where, group_by, stats, sort)
+        groups = table[-tail:] if tail else table[offset : offset + limit]
+        header = f"{len(groups):,} of {len(table):,} groups, " if group_by else ""
+        header += f"from {counted:,} rows"
+        if not tail and offset + len(groups) < len(table):
+            header += f"; next offset={offset + len(groups)}"
+        if gaps:
+            header += f"; values that aren't numbers were left out of {', '.join(sorted(gaps))}"
+        return f"[{header}]\n{compact({'columns': columns, 'rows': groups})}"
+
     around: list[str] = []  # fields next to the list of items: searched, but not counted as rows
-    if path or where or fields:
-        numbered = [(n, piece) for n, row in _select(body, path, where, fields) for piece in _narrow([row])]
+    if path or where or fields or sort.strip():
+        numbered = [(n, piece) for n, row in _select(body, path, where, fields, sort) for piece in _narrow([row])]
     else:
         table = parse([body])
         if table.unit == "items":

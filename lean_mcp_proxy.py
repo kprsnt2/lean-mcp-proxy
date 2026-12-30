@@ -211,6 +211,21 @@ def _text(message: str, *, error: bool = False) -> types.CallToolResult:
     return types.CallToolResult(content=[types.TextContent(type="text", text=message)], is_error=error)
 
 
+def _tighten(text: str, data: Any) -> str | None:
+    """The same JSON without its indentation, when the server itself says that `text` is `data`.
+
+    Only then: a file that happens to hold JSON has to stay as written, so that it can be edited.
+    """
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if parsed != data:
+        return None
+    tight = compact(parsed)
+    return tight if len(text) - len(tight) >= max(200, len(text) // 5) else None
+
+
 def _summary(name: str, tool: types.Tool) -> str:
     """One line: name(required, optional?) - first sentence."""
     props = list(tool.input_schema.get("properties", {}))
@@ -304,7 +319,8 @@ class Proxy:
                 name="call_tool",
                 description=(
                     "Run a tool, named server.tool. Prefer the tool's own limit/filter arguments. "
-                    "Repeated rows are merged (distinct=false for exact text); large results return a preview."
+                    "Repeated rows are merged and JSON records sent as columns+rows (distinct=false for "
+                    "exact text); large results return a preview."
                 ),
                 input_schema=run,
             ),
@@ -323,8 +339,9 @@ class Proxy:
             types.Tool(
                 name="load_full_result",
                 description=(
-                    "Read more of a previewed result. JSON: filter rows with where, keep some fields, "
-                    "or start from a nested path. Text: grep (regex). Page with offset/limit or tail. "
+                    "Read more of a previewed result. JSON: filter rows with where, keep some fields, sort, "
+                    "total them with group_by/stats, or start from a nested path. Text: grep (regex). "
+                    "Page with offset/limit or tail. "
                     "Pass only result_id for all of it, after asking the user."
                 ),
                 input_schema=obj(
@@ -334,6 +351,9 @@ class Proxy:
                     path=string,
                     where={"type": "array", "items": string, "description": "e.g. status=failed, total>100, name~^a"},
                     fields={"type": "array", "items": string},
+                    group_by={"type": "array", "items": string},
+                    stats={"type": "array", "items": string, "description": "count, sum:x, avg:x, min:x, max:x, distinct:x"},
+                    sort={"type": "string", "description": "a column; -name for largest first"},
                     offset=integer,
                     limit=integer,
                     tail=integer,
@@ -415,7 +435,17 @@ class Proxy:
             if len(structured) > 2 * sum(map(len, texts)):  # the data is only in structured_content
                 texts = [structured]
 
-        shaped = shape(texts, dedupe=args.get("distinct") is not False, threshold=self.threshold, ratio=self.ratio)
+        dedupe = args.get("distinct") is not False  # false asks for exactly what the server wrote
+        tight = None
+        if dedupe and len(texts) == 1 and result.structured_content is not None:
+            tight = _tighten(texts[0], result.structured_content)
+            texts = [tight] if tight else texts
+
+        shaped = shape(texts, dedupe=dedupe, threshold=self.threshold, ratio=self.ratio)
+        if shaped is None and tight:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=tight), *others], is_error=result.is_error
+            )
         if shaped is None:  # small and not repetitive: pass through unchanged
             return types.CallToolResult(
                 content=result.content,
@@ -424,19 +454,20 @@ class Proxy:
             )
 
         # Notes go in a block of their own, so that the first block is the data and nothing else.
-        remarks = [shaped.note] if shaped.note else []
+        remarks = [note for note in (shaped.note, shaped.summary) if note]
         if shaped.is_preview:
             result_id = f"r_{secrets.token_hex(4)}"
             full = [types.TextContent(type="text", text=t) for t in (shaped.body, shaped.body_note) if t] + others
             tokens = estimate_tokens(shaped.body)
-            self.saved[result_id] = Saved(name, full, shaped.body, bool(result.is_error), tokens)
+            self.saved[result_id] = Saved(name, full, shaped.source, bool(result.is_error), tokens)
             while len(self.saved) > MAX_SAVED_RESULTS:
                 self.saved.popitem(last=False)
             remarks.append(
                 f"[PREVIEW: {shaped.extent}. "
                 f'Full result (~{tokens:,} tokens) saved as result_id="{result_id}". '
                 "This is partial data, so don't conclude anything is absent. "
-                "To see more, call load_full_result with grep, where/fields, offset/limit or tail for just that part; "
+                "To see more, call load_full_result with where/fields, group_by/stats (totals), sort, grep, "
+                "offset/limit or tail for just that part; "
                 "ask the user before loading all of it.]"
             )
         # structured_content is dropped on purpose: it would carry the full data past the limit.
@@ -448,7 +479,7 @@ class Proxy:
         if saved is None:
             return _text("Unknown or expired result_id. Run the tool again.", error=True)
 
-        choices = ("grep", "path", "where", "fields", "offset", "limit", "tail")
+        choices = ("grep", "path", "where", "fields", "group_by", "stats", "sort", "offset", "limit", "tail")
         wanted = {k: args[k] for k in choices if args.get(k) not in (None, "", [], {})}
         if not wanted:
             what = f"the full result of {saved.name} (~{saved.tokens:,} tokens)"
@@ -468,6 +499,9 @@ class Proxy:
                 path=str(wanted.get("path", "")),
                 where=wanted.get("where", ()),
                 fields=wanted.get("fields", ()),
+                group_by=wanted.get("group_by", ()),
+                stats=wanted.get("stats", ()),
+                sort=str(wanted.get("sort", "")),
                 **numbers,
             )
         except (ValueError, TypeError) as exc:  # a condition or name the model should correct

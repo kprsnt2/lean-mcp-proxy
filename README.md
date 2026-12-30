@@ -1,10 +1,10 @@
 # lean-mcp-proxy
 
-Put many MCP servers behind a few small tools. The model sees every tool's name, loads a tool's full definition only when it needs it, and reads large or repetitive results in a much shorter form.
+Put many MCP servers behind a few small tools. The model sees every tool's name, loads a tool's full definition only when it needs it, and reads large or repetitive results in a much shorter form. It can filter, sort and total a large result without loading it.
 
 ```
 MCP client  <──>  lean-mcp-proxy  <──>  filesystem, git, GitHub, Notion, ...
-(sees 5 tools)    names · DISTINCT · LIMIT
+(sees 5 tools)    names · DISTINCT · tables · LIMIT · totals
 ```
 
 ## Use it with the MCP servers you already have
@@ -118,22 +118,24 @@ Token counts use the `o200k_base` tokenizer, so they are estimates for other mod
 | What is in context | Tokens | Saved |
 |---|---|---|
 | All 162 tools loaded directly | 40,435 | |
-| The proxy's 5 tools, including all 162 names | 1,445 | 96% |
-| After reading 1 tool's definition | 1,681 | 96% |
-| After reading 5 | 2,627 | 94% |
-| After reading 10 | 3,810 | 91% |
+| The proxy's 5 tools, including all 162 names | 1,528 | 96% |
+| After reading 1 tool's definition | 1,764 | 96% |
+| After reading 5 | 2,710 | 93% |
+| After reading 10 | 3,893 | 90% |
 
 **Tool results**
 
 | Case | Direct | Proxy | Saved | How |
 |---|---|---|---|---|
-| SQL, 600 rows | 11,402 | 863 | 92% | first 10% of rows |
+| SQL, 600 rows | 11,402 | 609 | 95% | first 10% of rows as a table, with totals over all rows |
 | SQL, 600 rows with 6 distinct values | 7,802 | 100 | 99% | DISTINCT, nothing lost |
-| `git log`, 200 commits | 15,913 | 1,728 | 89% | first and last 5% of lines |
-| 133 KB Python source file | 30,899 | 2,683 | 91% | first and last 5% of lines |
-| Log with retry spam (synthetic) | 24,439 | 441 | 98% | DISTINCT ignoring timestamps, then first and last 5% |
+| `git log`, 200 commits | 15,913 | 1,739 | 89% | first and last 5% of lines |
+| 133 KB Python source file | 30,899 | 2,695 | 91% | first and last 5% of lines |
+| Log with retry spam (synthetic) | 24,439 | 450 | 98% | DISTINCT ignoring timestamps, then first and last 5% |
 
-A preview saves tokens only if it is enough. Reading more costs what you read on top of the preview, and filtering keeps that small: on the 600 rows above, the ids of the pending Pune orders (the first 50 of 100 matches) take 262 tokens.
+A preview saves tokens only if it is enough. Reading more costs what you read on top of the preview, and filtering keeps that small: on the 600 rows above, counting them by city and status takes 73 tokens, and the ids of the pending Pune orders (the first 50 of 100 matches) take 262.
+
+**Smaller with nothing cut:** rows sent as a table went from 572 to 272 tokens for 30 rows and from 1,902 to 832 for 100. Both were then small enough to send whole.
 
 ### A very large server: Microsoft 365
 
@@ -141,9 +143,9 @@ A preview saves tokens only if it is enough. Reading more costs what you read on
 
 | Server setting | Tools | Direct | Through the proxy |
 |---|---|---|---|
-| `--preset mail` | 55 | 64,423 | 873 |
-| default | 203 | 247,059 | 1,984 |
-| `--org-mode` | 392 | 514,248 | 3,525 |
+| `--preset mail` | 55 | 64,423 | 956 |
+| default | 203 | 247,059 | 2,067 |
+| `--org-mode` | 392 | 514,248 | 3,608 |
 
 With the names in front of it, Claude Haiku picked the right tool for all of 24 test requests, at 55 tools and at 392. The requests were written after seeing the names, and each size was run once. This server also has a `--discovery` mode of its own, which is smaller still up front (928 tokens) if it is the only server you use.
 
@@ -151,8 +153,8 @@ With the names in front of it, Claude Haiku picked the right tool for all of 24 
 
 Two servers with 22 tools, run locally from the site's repository:
 
-- Tool definitions: 2,563 → 683 tokens.
-- 21 read-only calls: 34,597 → 13,540 tokens (61% less). The five large results were previewed, for example `get_hiring_evidence` 6,319 → 708 and `get_my_resume` 4,188 → 473. The other 16 passed through unchanged.
+- Tool definitions: 2,563 → 766 tokens.
+- 21 read-only calls: 34,597 → 12,550 tokens (64% less). The five large results were previewed, for example `get_hiring_evidence` 6,319 → 718 and `get_my_resume` 4,188 → 487. Four more got smaller with nothing cut, for example `get_ai_eco_telemetry` 1,634 → 1,148. The other 12 passed through unchanged.
 
 ### Finding the right tool
 
@@ -160,7 +162,7 @@ Two servers with 22 tools, run locally from the site's repository:
 
 | | All tools loaded directly | Proxy, search only (`--names-budget 0`) | Proxy, names listed (default) |
 |---|---|---|---|
-| Tool definitions in context | 40,435 tokens | 540 tokens | 1,445 tokens |
+| Tool definitions in context | 40,435 tokens | 623 tokens | 1,528 tokens |
 | Added for each new tool used | nothing | about 370 tokens (search + definition) | about 240 tokens (definition) |
 | Right tool on the first try | not measured | 42 of 47 (89%) | 46 of 47 (98%) |
 | Right tool among the 8 search results | | 47 of 47 (100%) | |
@@ -175,17 +177,19 @@ Listing the names buys a better first pick and costs about 900 tokens up front. 
 |---|---|
 | `search_tools` | Keyword search (BM25), as a fallback. With only `server`, lists that server's tool names. |
 | `describe_tool` | Input schema and annotations of one tool. Its `name` field is an `enum` of every tool. |
-| `call_tool` | Runs a tool, then applies DISTINCT and LIMIT to the result. |
+| `call_tool` | Runs a tool, then shrinks the result: DISTINCT, tables, LIMIT. |
 | `call_readonly_tool` | The same, only for tools their server marks read-only. Listed when there are any. |
-| `load_full_result` | Reads more of a previewed result: filtered rows, a part of it, or all of it once you agree. |
+| `load_full_result` | Reads more of a previewed result: filtered rows, totals, a part of it, or all of it once you agree. |
 
 **Names up front:** the names are listed while they fit in `--names-budget` (default 8,000 tokens, room for about a thousand tools). Past that, or with `--names-budget 0`, the model finds tools by keyword search.
 
 **DISTINCT** merges identical rows, list items or text blocks and keeps a count. In plain text only back-to-back repeated lines are merged, so code and logs keep their order. Lines that differ only in a leading timestamp (`2026-12-28T10:00:00 ...`) are merged too: the first line, the count and the last time are kept, the times in between are not. It is skipped when it would save little. Pass `distinct: false` to get exact text.
 
+**Tables** shrink JSON without cutting anything. Three or more records with the same keys are sent as `{"columns": [...], "rows": [[...]]}`, so each key is written once. Indented JSON also loses its extra spaces when the server sends the same data in structured form. Both are done only if the text gets at least a fifth smaller. A JSON file you read can be shown as a table too, so ask for `distinct: false` before editing one: it turns both off.
+
 **LIMIT** applies when a result is still over about 2,000 tokens, and gives the model a `result_id`:
 
-- Lists of rows: the first 10%.
+- Lists of rows: the first 10%, then totals over **all** rows (sums of number fields, counts of repeating values).
 - Plain text: the first and last 5% of lines, because errors are usually at the end.
 - Other JSON: long strings and lists are cut short and marked with `…`, and it stays valid JSON.
 
@@ -195,11 +199,13 @@ The data comes in the first text block. What was merged or cut is said in a seco
 
 - JSON: `where` picks rows (`city=Pune`, `total>100`, `date>=2026-01-01`, `name~^a`; all must hold), `fields` keeps only those fields, and `path` starts from a nested value such as `data.results`.
 - Text: `grep` takes a regular expression.
-- Either: `offset` and `limit` (50 rows unless you say otherwise), or `tail`.
+- Totals: `group_by` and `stats` (`count`, `sum:x`, `avg:x`, `min:x`, `max:x`, `distinct:x`) work like SQL's `GROUP BY`. The proxy does the arithmetic, not the model.
+- Order: `sort` takes a column, with `-` for largest first. So `group_by: ["city"]`, `stats: ["sum:total"]`, `sort: "-total"`, `limit: 5` is the top five cities.
+- Any of these: `offset` and `limit` (50 rows unless you say otherwise), or `tail`.
 
 A misspelled field name returns the real field names, so it can't be mistaken for "no matches". Parts are free up to about 2,000 tokens per result. Beyond that, and for the whole result, you are asked first.
 
-These are a few fixed filters, not `jq` or a code sandbox. `jq` programs can read environment variables, where your tokens may be, and can loop forever.
+These are a few fixed operations, not `jq` or a code sandbox. `jq` programs can read environment variables, where your tokens may be, and can loop forever.
 
 **Confirmation:** if the client supports MCP elicitation, the proxy asks you directly. If it doesn't, the model is told to ask and to send `user_confirmed: true`. In that case the proxy has to trust the model.
 
@@ -232,7 +238,8 @@ Other tool-search proxies exist. This one aims to be small and readable, with re
 - The tool list is read once at startup
 - Images and embedded resources pass through unchanged
 - The fallback search is keyword-based, with a small synonym list and no embeddings
-- `where` and `fields` select, they don't sum or sort, and can't combine results from two tools
+- Totals cover only what the tool returned. If a server sends 100 rows of 10,000, they are totals of those 100
+- Results of two tools can't be joined
 - The last 20 previewed results are kept in memory
 - Python-style rows (`[{'id': 1}, ...]`) over 1 MB are treated as text, to avoid using a lot of memory
 
