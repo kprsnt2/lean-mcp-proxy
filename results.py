@@ -328,8 +328,39 @@ def _prune(value: Any, room: int, depth: int = 0) -> Any:
     return value
 
 
+def _cut(table: Table, view: str, share: float) -> tuple[str, int, int, str, str]:
+    """About `share` of a result: the text, how much is shown of how much, and what that is in words."""
+    budget = math.ceil(len(view) * share)
+    total, unit = len(table.rows), table.unit
+    head, shown, extent = "", 0, ""
+    if unit == "lines":
+        half = max(1, math.ceil(total * share / 2))  # both ends, because errors are often last
+        if 2 * half < total:
+            shown = 2 * half
+            gap = f"[... {total - shown:,} lines not shown ...]"
+            head = "\n".join([*table.rows[:half], gap, *table.rows[-half:]])
+            extent = f"first {half:,} and last {half:,} of {total:,} lines"
+    elif unit != "json":
+        shown = max(1, math.ceil(total * share))
+        head = table.render(table.rows[:shown])
+        extent = f"first {shown:,} of {total:,} {unit}"
+
+    # Very uneven rows (one holds a whole article) can make that nearly everything or nearly nothing.
+    if not budget / 2 <= len(head) <= 2 * budget:
+        pruned = compact(_prune(_load(view.strip()), budget)) if unit in ("items", "json") else ""
+        if pruned and len(pruned) <= 2 * budget:
+            head, shown, total, unit = pruned, 0, 0, "json"
+            extent = "long text and lists are cut short where marked with …"
+        else:
+            half = max(budget // 2, 1)  # view[-0:] would be all of it
+            head = f"{view[:half]}\n[... {len(view) - 2 * half:,} characters not shown ...]\n{view[-half:]}"
+            shown, total, unit = 2 * half, len(view), "characters"
+            extent = f"first {half:,} and last {half:,} of {total:,} characters"
+    return head, shown, total, unit, extent
+
+
 def shape(
-    blocks: list[str], *, dedupe: bool = True, threshold: int = 2000, ratio: float = 0.1
+    blocks: list[str], *, dedupe: bool = True, threshold: int = 2000, ratio: float = 0.1, max_preview: int = 2000
 ) -> Shaped | None:
     """Return the smaller version of a result, or None to leave it untouched."""
     table = parse(blocks)
@@ -369,35 +400,16 @@ def shape(
             note = "\n".join(filter(None, (note, TABLE_NOTE)))
         return Shaped(small, body, note, body_note, False, source=source)
 
-    # LIMIT: about `ratio` of the result.
-    budget = math.ceil(len(view) * ratio)
-    total, unit = len(table.rows), table.unit
-    head, shown, extent = "", 0, ""
-    if unit == "lines":
-        half = max(1, math.ceil(total * ratio / 2))  # both ends, because errors are often last
-        if 2 * half < total:
-            shown = 2 * half
-            gap = f"[... {total - shown:,} lines not shown ...]"
-            head = "\n".join([*table.rows[:half], gap, *table.rows[-half:]])
-            extent = f"first {half:,} and last {half:,} of {total:,} lines"
-    elif unit != "json":
-        shown = max(1, math.ceil(total * ratio))
-        head = table.render(table.rows[:shown])
-        extent = f"first {shown:,} of {total:,} {unit}"
-
-    # Very uneven rows (one holds a whole article) can make that nearly everything or nearly nothing.
-    if not budget / 2 <= len(head) <= 2 * budget:
-        pruned = compact(_prune(_load(view.strip()), budget)) if unit in ("items", "json") else ""
-        if pruned and len(pruned) <= 2 * budget:
-            head, shown, total, unit = pruned, 0, 0, "json"
-            extent = "long text and lists are cut short where marked with …"
-        else:
-            half = budget // 2
-            head = f"{view[:half]}\n[... {len(view) - 2 * half:,} characters not shown ...]\n{view[-half:]}"
-            shown, total, unit = 2 * half, len(view), "characters"
-            extent = f"first {half:,} and last {half:,} of {total:,} characters"
-    if dedupe:
-        head = _as_table(head, counted) or head
+    # LIMIT: about `ratio` of the result, and never more than about `max_preview` tokens.
+    share = min(ratio, max_preview / estimate_tokens(small))
+    while True:
+        head, shown, total, unit, extent = _cut(table, view, share)
+        if dedupe:
+            head = _as_table(head, counted) or head
+        tokens = estimate_tokens(head)
+        if tokens <= max_preview or share * len(view) <= 200:
+            break
+        share *= 0.9 * max_preview / tokens  # rows or lines of very different sizes: ask for less
     summary = summarize(_records(original))
     return Shaped(head, body, note, body_note, True, shown, total, unit, extent, source, summary)
 

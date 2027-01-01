@@ -130,7 +130,7 @@ Token counts use the `o200k_base` tokenizer, so they are estimates for other mod
 | SQL, 600 rows | 11,402 | 609 | 95% | first 10% of rows as a table, with totals over all rows |
 | SQL, 600 rows with 6 distinct values | 7,802 | 100 | 99% | DISTINCT, nothing lost |
 | `git log`, 200 commits | 15,913 | 1,739 | 89% | first and last 5% of lines |
-| 133 KB Python source file | 30,899 | 2,695 | 91% | first and last 5% of lines |
+| 133 KB Python source file | 30,899 | 1,880 | 94% | first and last lines, up to the preview limit |
 | Log with retry spam (synthetic) | 24,439 | 450 | 98% | DISTINCT ignoring timestamps, then first and last 5% |
 
 A preview saves tokens only if it is enough. Reading more costs what you read on top of the preview, and filtering keeps that small: on the 600 rows above, counting them by city and status takes 73 tokens, and the ids of the pending Pune orders (the first 50 of 100 matches) take 262.
@@ -193,6 +193,8 @@ Listing the names buys a better first pick and costs about 900 tokens up front. 
 - Plain text: the first and last 5% of lines, because errors are usually at the end.
 - Other JSON: long strings and lists are cut short and marked with `…`, and it stays valid JSON.
 
+A preview also has a maximum of about 2,000 tokens, so a very large result shows less than those shares. The proxy only estimates tokens: dense text full of quotes and numbers can come to about 3,000.
+
 The data comes in the first text block. What was merged or cut is said in a second one.
 
 **Reading more:** `load_full_result` reads the saved copy, so the tool doesn't run again.
@@ -220,7 +222,7 @@ These are a few fixed operations, not `jq` or a code sandbox. `jq` programs can 
 
 Local servers get a minimal environment. List anything else they need under `env`.
 
-Options, after the file name: `--threshold 2000` (tokens before previewing), `--ratio 0.1` (share shown), `--names-budget 8000` (see above), `--timeout 120` (seconds).
+Options, after the file name: `--threshold 2000` (tokens before previewing), `--ratio 0.1` (share shown), `--max-preview 2000` (most tokens in a preview), `--names-budget 8000` (see above), `--timeout 120` (seconds).
 
 ## Before you rely on it
 

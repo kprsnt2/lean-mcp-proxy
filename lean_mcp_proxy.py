@@ -248,6 +248,7 @@ class Proxy:
         *,
         threshold: int = 2000,
         ratio: float = 0.1,
+        max_preview: int = 2000,
         names_budget: int = 8000,
         sign_in_note: str = "",
     ):
@@ -255,6 +256,7 @@ class Proxy:
         self.names_budget = names_budget
         self.threshold = threshold
         self.ratio = ratio
+        self.max_preview = max_preview
         self.saved: OrderedDict[str, Saved] = OrderedDict()
         self.catalog: dict[str, Entry] = {}
         meta: dict[str, tuple[str, str, list[str]]] = {}
@@ -441,7 +443,9 @@ class Proxy:
             tight = _tighten(texts[0], result.structured_content)
             texts = [tight] if tight else texts
 
-        shaped = shape(texts, dedupe=dedupe, threshold=self.threshold, ratio=self.ratio)
+        shaped = shape(
+            texts, dedupe=dedupe, threshold=self.threshold, ratio=self.ratio, max_preview=self.max_preview
+        )
         if shaped is None and tight:
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=tight), *others], is_error=result.is_error
@@ -556,7 +560,7 @@ class Proxy:
             how += " Tools whose annotations have readOnlyHint can be run with call_readonly_tool."
         return Server(
             "lean-mcp-proxy",
-            version="0.3.0",
+            version="0.3.1",
             instructions=f"Gives access to the tools of these servers: {servers}. {how}{self.sign_in_note}",
             on_list_tools=self.on_list_tools,
             on_call_tool=self.on_call_tool,
@@ -592,6 +596,7 @@ async def serve(options: argparse.Namespace) -> None:
             specs,
             threshold=options.threshold,
             ratio=options.ratio,
+            max_preview=options.max_preview,
             names_budget=options.names_budget,
             sign_in_note=_sign_in_note(options.config, unsigned),
         )
@@ -646,6 +651,7 @@ def main() -> None:
     parser.add_argument("config", help="JSON file with mcpServers")
     parser.add_argument("--threshold", type=int, default=2000, help="preview results larger than this many tokens")
     parser.add_argument("--ratio", type=float, default=0.1, help="share of rows shown in a preview")
+    parser.add_argument("--max-preview", type=int, default=2000, help="most tokens of data in a preview")
     parser.add_argument(
         "--names-budget", type=int, default=8000, help="list all tool names up front if they fit in this many tokens"
     )
@@ -653,6 +659,8 @@ def main() -> None:
     options = parser.parse_args()
     if not 0 < options.ratio <= 1:
         parser.error("--ratio must be between 0 and 1")
+    if options.max_preview < 200:
+        parser.error("--max-preview must be at least 200")
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING, format="%(name)s: %(message)s")
     log.setLevel(logging.INFO)  # stdout belongs to the protocol
     if __name__ != "__main__":  # started by the installed command: uvx, pipx or pip

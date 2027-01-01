@@ -309,3 +309,14 @@ def test_totals_count_every_row_even_when_repeats_were_merged():
     assert "_count" in shaped.text  # shown merged
     out = part(shaped.source, stats=["count", "sum:qty"]).split("\n")[1]
     assert json.loads(out)["rows"] == [[600, 1200]]
+
+
+def test_a_preview_has_a_maximum_size_however_big_the_result():
+    rows = [{"id": i, "city": "Pune", "note": "word " * (300 if i < 200 else 1)} for i in range(5000)]
+    log = "\n".join(f"request {i} took {i % 977} ms" for i in range(50_000))
+    fields = json.dumps({f"field{i}": "word " * 200 for i in range(500)})
+    # even rows, very uneven rows (big ones first), a log, one big object and one huge line
+    for text in (json.dumps(rows[200:]), json.dumps(rows), log, fields, "x" * 2_000_000):
+        shaped = shape([text], max_preview=1000)
+        assert shaped.is_preview and shaped.body == text
+        assert 300 < estimate_tokens(shaped.text) <= 1000
